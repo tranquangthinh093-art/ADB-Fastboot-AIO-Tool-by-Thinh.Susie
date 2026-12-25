@@ -1,0 +1,138 @@
+param(
+    [ValidateSet("", "cli", "gui", "both")]
+    [string]$Mode = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$repoRaw = "https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main"
+$localAppBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    $env:LOCALAPPDATA
+} elseif (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+    Join-Path $env:USERPROFILE "AppData\Local"
+} else {
+    [System.IO.Path]::GetTempPath()
+}
+$installDir = Join-Path $localAppBase "ThinhSusieADB"
+
+$selectedMode = $Mode.ToLowerInvariant()
+if ([string]::IsNullOrWhiteSpace($selectedMode)) {
+    Write-Host "=== ADB & Fastboot AIO Tool - Thinh.Susie Installer ===" -ForegroundColor Magenta
+    Write-Host "Select installation mode:" -ForegroundColor Yellow
+    Write-Host "  [1] CLI only (use 'susie-adb' in terminal)"
+    Write-Host "  [2] GUI only (DELTARUNE window + Desktop/Start Menu shortcut)"
+    Write-Host "  [3] Both CLI and GUI (Recommended)"
+    $choice = (Read-Host "Enter choice (1/2/3)").Trim()
+    $selectedMode = switch ($choice) {
+        "1" { "cli" }
+        "2" { "gui" }
+        "3" { "both" }
+        default { "" }
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($selectedMode)) {
+    Write-Host "Invalid selection. Installation cancelled." -ForegroundColor Red
+    return
+}
+
+New-Item -ItemType Directory -Path $installDir -Force | Out-Null
+
+$filesToFetch = @("core.ps1", "susie-adb.ps1")
+if ($selectedMode -in @("cli", "both")) { $filesToFetch += "cli.ps1" }
+if ($selectedMode -in @("gui", "both")) { $filesToFetch += "gui.ps1" }
+
+$localSourceDir = ""
+if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "core.ps1"))) {
+    $localSourceDir = $PSScriptRoot
+}
+
+foreach ($fileName in $filesToFetch) {
+    $destFile = Join-Path $installDir $fileName
+    if ($localSourceDir) {
+        Write-Host "Copying $fileName..." -ForegroundColor Cyan
+        Copy-Item -Path (Join-Path $localSourceDir $fileName) -Destination $destFile -Force
+    } else {
+        Write-Host "Downloading $fileName..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri "$repoRaw/$fileName" -OutFile $destFile -UseBasicParsing
+    }
+}
+
+if ($selectedMode -eq "cli") {
+    $oldGui = Join-Path $installDir "gui.ps1"
+    if (Test-Path $oldGui) { Remove-Item $oldGui -Force -ErrorAction SilentlyContinue }
+}
+if ($selectedMode -eq "gui") {
+    $oldCli = Join-Path $installDir "cli.ps1"
+    if (Test-Path $oldCli) { Remove-Item $oldCli -Force -ErrorAction SilentlyContinue }
+}
+
+if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
+    if ($localSourceDir -and (Test-Path (Join-Path $localSourceDir "adb.exe"))) {
+        Write-Host "Copying local Android Platform-Tools..." -ForegroundColor Cyan
+        $ptFiles = @(
+            "adb.exe", "fastboot.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll",
+            "libwinpthread-1.dll", "sqlite3.exe", "etc1tool.exe", "hprof-conv.exe",
+            "make_f2fs.exe", "make_f2fs_casefold.exe", "mke2fs.exe", "mke2fs.conf",
+            "source.properties"
+        )
+        foreach ($pt in $ptFiles) {
+            $srcPt = Join-Path $localSourceDir $pt
+            if (Test-Path $srcPt) {
+                Copy-Item -Path $srcPt -Destination (Join-Path $installDir $pt) -Force
+            }
+        }
+    } else {
+        $zipPath = Join-Path $env:TEMP "thinhsusie_platform_tools.zip"
+        $extractDir = Join-Path $env:TEMP "thinhsusie_platform_tools_extract"
+        Write-Host "Downloading Android Platform-Tools from Google..." -ForegroundColor Cyan
+        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath -UseBasicParsing
+        if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
+        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+        Copy-Item -Path (Join-Path $extractDir "platform-tools\*") -Destination $installDir -Recurse -Force
+        Remove-Item $zipPath, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($selectedMode -in @("cli", "both")) {
+    $shimPath = Join-Path $installDir "susie-adb.cmd"
+    $shimContent = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File `"%~dp0susie-adb.ps1`" %*"
+    Set-Content -Path $shimPath -Value $shimContent -Encoding ASCII
+
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($segments -notcontains $installDir) {
+        $newPath = ($segments + $installDir) -join ";"
+        [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
+    }
+    if (($env:Path -split ";") -notcontains $installDir) {
+        $env:Path += ";$installDir"
+    }
+}
+
+if ($selectedMode -in @("gui", "both")) {
+    $wsh = New-Object -ComObject WScript.Shell
+    $shortcutDirs = @(
+        [Environment]::GetFolderPath("Desktop"),
+        [Environment]::GetFolderPath("Programs")
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+    foreach ($dir in $shortcutDirs) {
+        $lnkPath = Join-Path $dir "ADB Fastboot AIO (Thinh.Susie).lnk"
+        $sc = $wsh.CreateShortcut($lnkPath)
+        $sc.TargetPath = "powershell.exe"
+        $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$installDir\gui.ps1`""
+        $sc.WorkingDirectory = $installDir
+        $sc.Save()
+    }
+}
+
+Write-Host ""
+Write-Host "Installation complete!" -ForegroundColor Green
+Write-Host "Install folder: $installDir" -ForegroundColor DarkGray
+if ($selectedMode -in @("cli", "both")) {
+    Write-Host "-> Run 'susie-adb' or 'susie-adb help' in PowerShell/CMD." -ForegroundColor Yellow
+}
+if ($selectedMode -in @("gui", "both")) {
+    Write-Host "-> Desktop & Start Menu shortcuts created for GUI." -ForegroundColor Yellow
+}

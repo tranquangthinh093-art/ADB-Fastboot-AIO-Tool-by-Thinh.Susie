@@ -1,6 +1,7 @@
 param(
     [ValidateSet("", "cli", "gui", "both")]
-    [string]$Mode = ""
+    [string]$Mode = "",
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,6 +15,23 @@ $localAppBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     [System.IO.Path]::GetTempPath()
 }
 $installDir = Join-Path $localAppBase "ThinhSusieADB"
+
+if ($Uninstall) {
+    $shortcutDirs = @(
+        [Environment]::GetFolderPath("Desktop"),
+        [Environment]::GetFolderPath("Programs")
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    foreach ($dir in $shortcutDirs) {
+        $lnk = Join-Path $dir "ADB Fastboot AIO (Thinh.Susie).lnk"
+        if (Test-Path $lnk) { Remove-Item $lnk -Force -ErrorAction SilentlyContinue }
+    }
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and ($_ -ine $installDir) })
+    [Environment]::SetEnvironmentVariable("Path", ($segments -join ";"), "User")
+    if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host "Uninstallation complete." -ForegroundColor Yellow
+    return
+}
 
 $selectedMode = $Mode.ToLowerInvariant()
 if ([string]::IsNullOrWhiteSpace($selectedMode)) {
@@ -38,7 +56,7 @@ if ([string]::IsNullOrWhiteSpace($selectedMode)) {
 
 New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
-$filesToFetch = @("core.ps1", "susie-adb.ps1")
+$filesToFetch = @("core.ps1", "susie-adb.ps1", "install.ps1")
 if ($selectedMode -in @("cli", "both")) { $filesToFetch += "cli.ps1" }
 if ($selectedMode -in @("gui", "both")) { $filesToFetch += "gui.ps1" }
 
@@ -68,6 +86,7 @@ if ($selectedMode -eq "gui") {
 }
 
 if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
+    $needPlatformToolsDownload = $true
     if ($localSourceDir -and (Test-Path (Join-Path $localSourceDir "adb.exe"))) {
         Write-Host "Copying local Android Platform-Tools..." -ForegroundColor Cyan
         $ptFiles = @(
@@ -82,7 +101,19 @@ if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
                 Copy-Item -Path $srcPt -Destination (Join-Path $installDir $pt) -Force
             }
         }
+        $needPlatformToolsDownload = $false
     } else {
+        $existingAdb = Get-Command "adb.exe" -ErrorAction SilentlyContinue
+        $existingFb = Get-Command "fastboot.exe" -ErrorAction SilentlyContinue
+        if ($existingAdb -and $existingFb -and [string]::IsNullOrWhiteSpace($Mode)) {
+            $reuseAns = (Read-Host "Found adb.exe & fastboot.exe in PATH. Reuse them instead of downloading? (Y/n)").Trim()
+            if ($reuseAns -notmatch "^[nN]") {
+                $needPlatformToolsDownload = $false
+            }
+        }
+    }
+
+    if ($needPlatformToolsDownload) {
         $zipPath = Join-Path $env:TEMP "thinhsusie_platform_tools.zip"
         $extractDir = Join-Path $env:TEMP "thinhsusie_platform_tools_extract"
         Write-Host "Downloading Android Platform-Tools from Google..." -ForegroundColor Cyan
@@ -94,10 +125,51 @@ if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
     }
 }
 
+function Resolve-PreferredPowerShell {
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $selfExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if (-not [string]::IsNullOrWhiteSpace($selfExe) -and (Test-Path $selfExe)) {
+            return $selfExe
+        }
+    }
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $pf7 = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
+        if (Test-Path $pf7) { $candidates.Add($pf7) }
+    }
+    foreach ($cmd in @(Get-Command "pwsh.exe" -All -ErrorAction SilentlyContinue)) {
+        if ($cmd.Source -and (Test-Path $cmd.Source)) { $candidates.Add($cmd.Source) }
+    }
+    foreach ($cand in ($candidates | Select-Object -Unique)) {
+        try {
+            $verOut = & $cand -NoProfile -Command '$PSVersionTable.PSVersion.Major' 2>$null
+            $verText = ([string]$verOut).Trim()
+            if ($LASTEXITCODE -eq 0 -and $verText -match '^\d+$' -and [int]$verText -ge 7) {
+                return $cand
+            }
+        } catch {}
+    }
+    return "powershell.exe"
+}
+
+$preferredPs = Resolve-PreferredPowerShell
+
 if ($selectedMode -in @("cli", "both")) {
     $shimPath = Join-Path $installDir "susie-adb.cmd"
-    $shimContent = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File `"%~dp0susie-adb.ps1`" %*"
-    Set-Content -Path $shimPath -Value $shimContent -Encoding ASCII
+    $shimLines = New-Object System.Collections.Generic.List[string]
+    $shimLines.Add("@echo off")
+    $shimLines.Add('if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" (')
+    $shimLines.Add('    "%ProgramFiles%\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0susie-adb.ps1" %*')
+    $shimLines.Add('    exit /b %errorlevel%')
+    $shimLines.Add(')')
+    if ($preferredPs -match "pwsh\.exe$") {
+        $shimLines.Add("if exist `"$preferredPs`" (")
+        $shimLines.Add("    `"$preferredPs`" -NoProfile -ExecutionPolicy Bypass -STA -File `"%~dp0susie-adb.ps1`" %*")
+        $shimLines.Add('    exit /b %errorlevel%')
+        $shimLines.Add(')')
+    }
+    $shimLines.Add('powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0susie-adb.ps1" %*')
+    Set-Content -Path $shimPath -Value ($shimLines -join "`r`n") -Encoding ASCII
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -120,15 +192,17 @@ if ($selectedMode -in @("gui", "both")) {
     foreach ($dir in $shortcutDirs) {
         $lnkPath = Join-Path $dir "ADB Fastboot AIO (Thinh.Susie).lnk"
         $sc = $wsh.CreateShortcut($lnkPath)
-        $sc.TargetPath = "powershell.exe"
+        $sc.TargetPath = $preferredPs
         $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$installDir\gui.ps1`""
         $sc.WorkingDirectory = $installDir
+        $sc.WindowStyle = 7
         $sc.Save()
     }
 }
 
 Write-Host ""
 Write-Host "Installation complete!" -ForegroundColor Green
+Write-Host "PowerShell host: $preferredPs" -ForegroundColor DarkGray
 Write-Host "Install folder: $installDir" -ForegroundColor DarkGray
 if ($selectedMode -in @("cli", "both")) {
     Write-Host "-> Run 'susie-adb' or 'susie-adb help' in PowerShell/CMD." -ForegroundColor Yellow

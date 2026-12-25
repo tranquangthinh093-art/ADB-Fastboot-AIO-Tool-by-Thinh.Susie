@@ -1,4 +1,77 @@
 # ADB-Fastboot-AIO-Tool-by-Thinh.Susie
-An all-in-one graphical user interface (GUI) tool for ADB & Fastboot on Windows, styled after DELTARUNE and built using Windows PowerShell ISE 5.1.
 
-install in PowerShell:irm https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main/install.ps1 | iex
+An all-in-one ADB & Fastboot toolkit for Windows featuring both a **DELTARUNE-styled GUI** and a full-featured **CLI**, built in PowerShell. Automatically uses **PowerShell 7 (`pwsh.exe`)** when available and falls back to **Windows PowerShell 5.1 (`powershell.exe`)**.
+
+## Quick Install (PowerShell)
+
+Run this command in PowerShell (no Administrator rights required):
+
+```powershell
+irm https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main/install.ps1 | iex
+```
+
+During setup, choose your mode:
+1. **CLI only** (`susie-adb` added to User `PATH`)
+2. **GUI only** (DELTARUNE WinForms interface + Desktop/Start Menu shortcut)
+3. **Both CLI and GUI** (Recommended)
+
+## Features
+
+- **Dual Mode (CLI + GUI):** Switch between terminal workflows and the DELTARUNE battle console anytime.
+- **PowerShell 7 Priority:** Runs on `pwsh.exe` if installed and runnable, otherwise falls back cleanly to Windows PowerShell 5.1.
+- **Multi-Device Support:** Detects `device`, `unauthorized`, `recovery`, `sideload`, and `offline` states, with target device selection (`-s <serial>` or GUI dropdown).
+- **Bootloader & Partition Tools:** Unlock/Relock bootloader, Fastboot reboot, `getvar all`, check/switch A/B slots, flash `.img` partitions, ADB sideload `.zip`, and install `.apk`.
+- **File & Debug Utilities:** Drag & drop `.apk` / `.zip` / `.img` directly onto the GUI, Push/Pull files, one-click `screencap`, `logcat` dump, `scrcpy` mirror launch, and Display DPI / Resolution control.
+- **Wireless ADB:** Enable TCP/IP `5555`, auto-detect device Wi-Fi IP, connect, and disconnect.
+- **App Manager:** List/filter system packages, Disable, Enable, Uninstall for user 0 (keep data), Clear Data, and Force Stop.
+- **Self-Update & Uninstall:** Built-in `susie-adb update` and `susie-adb uninstall`.
+
+## CLI Usage
+
+```text
+susie-adb [-s <serial>] <command> [args]
+```
+
+| Command | Description |
+| :--- | :--- |
+| `susie-adb` | Choose CLI or GUI (when both are installed) |
+| `susie-adb gui` | Launch DELTARUNE GUI |
+| `susie-adb cli` | Open interactive CLI menu |
+| `susie-adb status` | Scan connected ADB and Fastboot devices |
+| `susie-adb target <serial\|auto>` | Pin target serial or reset to Auto |
+| `susie-adb reboot [mode]` | `system`, `recovery`, `bootloader`, `fastbootd`, `fb` |
+| `susie-adb bl-status` | Show `fastboot getvar all` |
+| `susie-adb unlock` / `lock` | Unlock or relock bootloader |
+| `susie-adb slot [get\|a\|b]` | Query or switch active A/B slot |
+| `susie-adb install <apk>` | Install or update APK |
+| `susie-adb sideload <zip>` | Sideload ZIP package |
+| `susie-adb flash <part> <img>` | Flash `.img` to partition |
+| `susie-adb push <local> [remote]` | Push file to `/sdcard/Download/` |
+| `susie-adb pull <remote> [dir]` | Pull file to `PulledFiles/` |
+| `susie-adb tcpip [port]` | Enable ADB TCP/IP (`5555`) |
+| `susie-adb wifi-ip` | Detect device Wi-Fi IP |
+| `susie-adb wifi-connect <ip:port>` | Connect Wireless ADB |
+| `susie-adb wifi-disconnect [ip]` | Disconnect Wireless ADB |
+| `susie-adb shell <cmd...>` | Execute ADB shell command |
+| `susie-adb battery` / `info` | Show battery stats or device properties |
+| `susie-adb display` | Show current screen size and DPI |
+| `susie-adb dpi <val\|reset>` | Change or reset display density |
+| `susie-adb resolution <WxH\|reset>` | Change or reset display resolution |
+| `susie-adb screencap [dir]` | Save screenshot PNG to `Screenshots/` |
+| `susie-adb logcat [dir]` | Dump system logcat to `Logs/` |
+| `susie-adb mirror` | Launch `scrcpy.exe` mirror |
+| `susie-adb apps [filter]` | List system packages |
+| `susie-adb disable-app <pkg>` | Disable package for user 0 |
+| `susie-adb enable-app <pkg>` | Re-enable package |
+| `susie-adb uninstall-app <pkg>` | Uninstall package for user 0 |
+| `susie-adb clear-app <pkg>` | Clear package data and cache |
+| `susie-adb stop-app <pkg>` | Force stop package |
+| `susie-adb update` | Update scripts from GitHub |
+| `susie-adb uninstall` | Remove tool, PATH entry, and shortcuts |
+
+## GUI Shortcuts
+
+- `F5`: Scan ADB & Fastboot devices
+- `Ctrl + S`: Save console log
+- `Ctrl + L`: Clear console log (`MERCY`)
+- Drag & drop `.apk`, `.zip`, or `.img` files anywhere on the GUI window.

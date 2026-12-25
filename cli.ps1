@@ -40,6 +40,7 @@ function Write-CliHelp {
     Write-Host "  gui                           Launch DELTARUNE GUI"
     Write-Host "  cli                           Launch interactive CLI menu"
     Write-Host "  status                        Scan ADB and Fastboot devices"
+    Write-Host "  doctor                        Restart ADB server and diagnose USB/drivers"
     Write-Host "  target [serial|auto]          Set target device serial"
     Write-Host "  reboot [mode]                 system | recovery | bootloader | fastbootd | fb"
     Write-Host "  bl-status                     Run fastboot getvar all"
@@ -63,7 +64,8 @@ function Write-CliHelp {
     Write-Host "  resolution <WxH|reset>        Set or reset display size"
     Write-Host "  screencap [output_dir]        Save device screenshot"
     Write-Host "  logcat [output_dir]           Save adb logcat dump"
-    Write-Host "  mirror                        Start scrcpy screen mirror"
+    Write-Host "  mirror                        Start scrcpy screen mirror (auto-installs if missing)"
+    Write-Host "  install-scrcpy                Download latest official scrcpy for mirroring"
     Write-Host "  apps [filter]                 List system packages"
     Write-Host "  disable-app <package>         Disable system app for user 0"
     Write-Host "  enable-app <package>          Enable system app"
@@ -146,6 +148,7 @@ function Invoke-CliDispatch {
             Write-CliHelp
         }
         { $_ -in @("status", "scan") } {
+            [void](Start-AdbDaemon)
             $conn = Get-ConnectionStatus
             $adbCol = if ($conn.AdbSeverity -eq "ok") { "Cyan" } elseif ($conn.AdbSeverity -eq "warn") { "Yellow" } else { "DarkGray" }
             Write-Host "* ADB: $($conn.AdbSummaryText)" -ForegroundColor $adbCol
@@ -154,11 +157,18 @@ function Invoke-CliDispatch {
             Write-Host "* Fastboot: $($conn.FastbootSummaryText)" -ForegroundColor $fbCol
             foreach ($d in $conn.FastbootDevices) { Write-Host "  - $($d.Serial) [$($d.State)]" -ForegroundColor White }
         }
+        { $_ -in @("doctor", "restart-adb", "fix-adb") } {
+            Write-Host "* Running ADB Doctor (restarting ADB server & scanning drivers)..." -ForegroundColor Cyan
+            $doc = Invoke-AdbDoctor
+            Write-Host $doc.Report -ForegroundColor White
+        }
         "target" {
             if ($argsList.Count -eq 0 -or $argsList[0] -ieq "auto") {
                 $script:SelectedAdbSerial = ""
                 $script:SelectedFastbootSerial = ""
                 Write-Host "* Target reset to Auto." -ForegroundColor Cyan
+            } elseif ($argsList[0].ToLowerInvariant() -in @("exit", "back", "cancel", "quit", "q", "0")) {
+                Write-Host "* Kept current target." -ForegroundColor DarkGray
             } else {
                 $script:SelectedAdbSerial = $argsList[0]
                 $script:SelectedFastbootSerial = $argsList[0]
@@ -360,7 +370,29 @@ function Invoke-CliDispatch {
             $col = if ($res.Success) { "Yellow" } else { "Red" }
             Write-Host "* $($res.Message)" -ForegroundColor $col
         }
+        "install-scrcpy" {
+            Write-Host "* Downloading latest official scrcpy from GitHub..." -ForegroundColor Cyan
+            $inst = Install-ScrcpyPackage
+            $col = if ($inst.Success) { "Green" } else { "Red" }
+            Write-Host "* $($inst.Message)" -ForegroundColor $col
+        }
         "mirror" {
+            $scrcpyExe = Resolve-ScrcpyPath
+            if ([string]::IsNullOrWhiteSpace($scrcpyExe)) {
+                $ans = (Read-Host "* scrcpy.exe not found. Download latest official scrcpy now? (Y/n)").Trim()
+                if ($ans -notmatch "^[nN]") {
+                    Write-Host "* Downloading scrcpy..." -ForegroundColor Cyan
+                    $inst = Install-ScrcpyPackage
+                    if (-not $inst.Success) {
+                        Write-Host "* $($inst.Message)" -ForegroundColor Red
+                        return
+                    }
+                    Write-Host "* $($inst.Message)" -ForegroundColor Green
+                } else {
+                    Write-Host "* Mirror cancelled (scrcpy.exe required)." -ForegroundColor Yellow
+                    return
+                }
+            }
             $res = Start-PhoneMirror
             $col = if ($res.Success) { "Cyan" } else { "Yellow" }
             Write-Host "* $($res.Message)" -ForegroundColor $col
@@ -446,182 +478,218 @@ function Invoke-CliDispatch {
 
 function Start-CliMenu {
     $hasGui = Test-Path (Join-Path $PSScriptRoot "gui.ps1")
-    while ($true) {
-        Write-CliBanner
-        Write-Host "  [1]  Scan & Select Target Device" -ForegroundColor Cyan
-        Write-Host "  [2]  Reboot (System / Recovery / Bootloader / Fastbootd / FB)" -ForegroundColor Yellow
-        Write-Host "  [3]  Bootloader & Slots (Status / Unlock / Lock / Slot A-B)" -ForegroundColor Magenta
-        Write-Host "  [4]  Install APK" -ForegroundColor White
-        Write-Host "  [5]  ADB Sideload ZIP" -ForegroundColor White
-        Write-Host "  [6]  Flash IMG to Partition" -ForegroundColor White
-        Write-Host "  [7]  File Transfer (Push / Pull)" -ForegroundColor White
-        Write-Host "  [8]  Wireless ADB (TCP/IP 5555 / Get IP / Connect / Disconnect)" -ForegroundColor White
-        Write-Host "  [9]  Run ADB Shell Command" -ForegroundColor White
-        Write-Host "  [10] Device Info, Battery & Display (DPI / Resolution)" -ForegroundColor Cyan
-        Write-Host "  [11] Screen Capture, Logcat & Mirror" -ForegroundColor Cyan
-        Write-Host "  [12] System Apps (List / Disable / Enable / Uninstall / Clear / Stop)" -ForegroundColor White
-        Write-Host "  [U]  Update Tool from GitHub" -ForegroundColor DarkCyan
-        Write-Host "  [X]  Uninstall Tool" -ForegroundColor DarkRed
-        if ($hasGui) {
-            Write-Host "  [G]  Switch to DELTARUNE GUI" -ForegroundColor Green
-        }
-        Write-Host "  [0]  MERCY (Exit)" -ForegroundColor DarkGray
-        Write-Host ""
+    [void](Start-AdbDaemon)
+    try {
+        while ($true) {
+            Write-CliBanner
+            Write-Host "  [1]  Scan, Diagnose & Select Target Device" -ForegroundColor Cyan
+            Write-Host "  [2]  Reboot (System / Recovery / Bootloader / Fastbootd / FB)" -ForegroundColor Yellow
+            Write-Host "  [3]  Bootloader & Slots (Status / Unlock / Lock / Slot A-B)" -ForegroundColor Magenta
+            Write-Host "  [4]  Install APK" -ForegroundColor White
+            Write-Host "  [5]  ADB Sideload ZIP" -ForegroundColor White
+            Write-Host "  [6]  Flash IMG to Partition" -ForegroundColor White
+            Write-Host "  [7]  File Transfer (Push / Pull)" -ForegroundColor White
+            Write-Host "  [8]  Wireless ADB (TCP/IP 5555 / Get IP / Connect / Disconnect)" -ForegroundColor White
+            Write-Host "  [9]  Run ADB Shell Command" -ForegroundColor White
+            Write-Host "  [10] Device Info, Battery & Display (DPI / Resolution)" -ForegroundColor Cyan
+            Write-Host "  [11] Screen Capture, Logcat & Mirror" -ForegroundColor Cyan
+            Write-Host "  [12] System Apps (List / Disable / Enable / Uninstall / Clear / Stop)" -ForegroundColor White
+            Write-Host "  [U]  Update Tool from GitHub" -ForegroundColor DarkCyan
+            Write-Host "  [X]  Uninstall Tool" -ForegroundColor DarkRed
+            if ($hasGui) {
+                Write-Host "  [G]  Switch to DELTARUNE GUI" -ForegroundColor Green
+            }
+            Write-Host "  [0]  MERCY (Exit)" -ForegroundColor DarkGray
+            Write-Host ""
 
-        $sel = (Read-Host "* Select ACT").Trim()
-        switch ($sel.ToUpperInvariant()) {
-            "1" {
-                Invoke-CliDispatch "status" @()
-                $serialIn = (Read-Host "Enter serial to target (blank = keep current, 'auto' = reset)").Trim()
-                if (-not [string]::IsNullOrWhiteSpace($serialIn)) {
-                    Invoke-CliDispatch "target" @($serialIn)
-                }
-            }
-            "2" {
-                Write-Host "  [1] System  [2] Recovery  [3] Bootloader  [4] Fastbootd  [5] Fastboot Reboot" -ForegroundColor Yellow
-                $r = (Read-Host "Target").Trim()
-                switch ($r) {
-                    "1" { Invoke-CliDispatch "reboot" @("system") }
-                    "2" { Invoke-CliDispatch "reboot" @("recovery") }
-                    "3" { Invoke-CliDispatch "reboot" @("bootloader") }
-                    "4" { Invoke-CliDispatch "reboot" @("fastbootd") }
-                    "5" { Invoke-CliDispatch "reboot" @("fb") }
-                }
-            }
-            "3" {
-                Write-Host "  [1] BL Status  [2] Unlock  [3] Relock  [4] Check Slot  [5] Slot A  [6] Slot B" -ForegroundColor Magenta
-                $b = (Read-Host "Action").Trim()
-                switch ($b) {
-                    "1" { Invoke-CliDispatch "bl-status" @() }
-                    "2" { Invoke-CliDispatch "unlock" @() }
-                    "3" { Invoke-CliDispatch "lock" @() }
-                    "4" { Invoke-CliDispatch "slot" @("get") }
-                    "5" { Invoke-CliDispatch "slot" @("a") }
-                    "6" { Invoke-CliDispatch "slot" @("b") }
-                }
-            }
-            "4" {
-                $path = Read-Host "APK file path"
-                if (-not [string]::IsNullOrWhiteSpace($path)) { Invoke-CliDispatch "install" @($path) }
-            }
-            "5" {
-                $path = Read-Host "ZIP file path"
-                if (-not [string]::IsNullOrWhiteSpace($path)) { Invoke-CliDispatch "sideload" @($path) }
-            }
-            "6" {
-                Write-Host "  Common partitions: recovery, boot, init_boot, vbmeta, vendor_boot, system, super" -ForegroundColor DarkGray
-                $part = (Read-Host "Partition name").Trim()
-                $path = Read-Host "IMG file path"
-                if (-not [string]::IsNullOrWhiteSpace($part) -and -not [string]::IsNullOrWhiteSpace($path)) {
-                    Invoke-CliDispatch "flash" @($part, $path)
-                }
-            }
-            "7" {
-                Write-Host "  [1] Push file to device  [2] Pull file from device" -ForegroundColor White
-                $t = (Read-Host "Action").Trim()
-                if ($t -eq "1") {
-                    $lp = Read-Host "Local file path"
-                    $rd = (Read-Host "Remote folder (default /sdcard/Download/)").Trim()
-                    if (-not [string]::IsNullOrWhiteSpace($lp)) {
-                        if ([string]::IsNullOrWhiteSpace($rd)) { Invoke-CliDispatch "push" @($lp) }
-                        else { Invoke-CliDispatch "push" @($lp, $rd) }
+            $sel = (Read-Host "* Select ACT").Trim()
+            switch ($sel.ToUpperInvariant()) {
+                "1" {
+                    $conn = Get-ConnectionStatus
+                    $adbCol = if ($conn.AdbSeverity -eq "ok") { "Cyan" } elseif ($conn.AdbSeverity -eq "warn") { "Yellow" } else { "DarkGray" }
+                    Write-Host "* ADB: $($conn.AdbSummaryText)" -ForegroundColor $adbCol
+                    $allTargets = New-Object System.Collections.Generic.List[object]
+                    $idx = 1
+                    foreach ($d in $conn.AdbDevices) {
+                        Write-Host "  [$idx] [ADB] $($d.Serial) ($($d.State))" -ForegroundColor White
+                        $allTargets.Add([PSCustomObject]@{ Type = "ADB"; Serial = $d.Serial })
+                        $idx++
                     }
-                } elseif ($t -eq "2") {
-                    $rp = (Read-Host "Remote file path (e.g. /sdcard/Download/test.txt)").Trim()
-                    if (-not [string]::IsNullOrWhiteSpace($rp)) { Invoke-CliDispatch "pull" @($rp) }
-                }
-            }
-            "8" {
-                Write-Host "  [1] Enable TCP/IP 5555  [2] Get Wi-Fi IP  [3] Connect  [4] Disconnect" -ForegroundColor Yellow
-                $w = (Read-Host "Action").Trim()
-                switch ($w) {
-                    "1" { Invoke-CliDispatch "tcpip" @("5555") }
-                    "2" { Invoke-CliDispatch "wifi-ip" @() }
-                    "3" {
-                        $ip = (Read-Host "Enter IP:Port (e.g. 192.168.1.10:5555)").Trim()
-                        if (-not [string]::IsNullOrWhiteSpace($ip)) { Invoke-CliDispatch "wifi-connect" @($ip) }
+                    $fbCol = if ($conn.FastbootConnected) { "Yellow" } else { "DarkGray" }
+                    Write-Host "* Fastboot: $($conn.FastbootSummaryText)" -ForegroundColor $fbCol
+                    foreach ($d in $conn.FastbootDevices) {
+                        Write-Host "  [$idx] [FB] $($d.Serial) ($($d.State))" -ForegroundColor White
+                        $allTargets.Add([PSCustomObject]@{ Type = "FB"; Serial = $d.Serial })
+                        $idx++
                     }
-                    "4" {
-                        $ip = (Read-Host "Enter IP:Port (blank for all)").Trim()
-                        if ([string]::IsNullOrWhiteSpace($ip)) { Invoke-CliDispatch "wifi-disconnect" @() }
-                        else { Invoke-CliDispatch "wifi-disconnect" @($ip) }
-                    }
-                }
-            }
-            "9" {
-                $shellCmd = (Read-Host "adb shell").Trim()
-                if (-not [string]::IsNullOrWhiteSpace($shellCmd)) { Invoke-CliDispatch "shell" @($shellCmd) }
-            }
-            "10" {
-                Write-Host "  [1] Device & Battery  [2] Show Display  [3] Set DPI  [4] Set Resolution" -ForegroundColor Cyan
-                $d = (Read-Host "Action").Trim()
-                switch ($d) {
-                    "1" {
-                        Invoke-CliDispatch "info" @()
-                        Invoke-CliDispatch "battery" @()
-                    }
-                    "2" { Invoke-CliDispatch "display" @() }
-                    "3" {
-                        $v = (Read-Host "Enter DPI (e.g. 420 or 'reset')").Trim()
-                        if (-not [string]::IsNullOrWhiteSpace($v)) { Invoke-CliDispatch "dpi" @($v) }
-                    }
-                    "4" {
-                        $v = (Read-Host "Enter WxH (e.g. 1080x2400 or 'reset')").Trim()
-                        if (-not [string]::IsNullOrWhiteSpace($v)) { Invoke-CliDispatch "resolution" @($v) }
-                    }
-                }
-            }
-            "11" {
-                Write-Host "  [1] Screen Capture  [2] Dump Logcat  [3] Launch Mirror (scrcpy)" -ForegroundColor Cyan
-                $m = (Read-Host "Action").Trim()
-                if ($m -eq "1") { Invoke-CliDispatch "screencap" @() }
-                elseif ($m -eq "2") { Invoke-CliDispatch "logcat" @() }
-                elseif ($m -eq "3") { Invoke-CliDispatch "mirror" @() }
-            }
-            "12" {
-                Write-Host "  [1] List  [2] Disable  [3] Enable  [4] Uninstall U0  [5] Clear Data  [6] Force Stop" -ForegroundColor White
-                $a = (Read-Host "Action").Trim()
-                if ($a -eq "1") {
-                    $flt = (Read-Host "Filter keyword (blank for all)").Trim()
-                    Invoke-CliDispatch "apps" @($flt)
-                } elseif ($a -in @("2", "3", "4", "5", "6")) {
-                    $pkg = (Read-Host "Package name").Trim()
-                    if (-not [string]::IsNullOrWhiteSpace($pkg)) {
-                        switch ($a) {
-                            "2" { Invoke-CliDispatch "disable-app" @($pkg) }
-                            "3" { Invoke-CliDispatch "enable-app" @($pkg) }
-                            "4" { Invoke-CliDispatch "uninstall-app" @($pkg) }
-                            "5" { Invoke-CliDispatch "clear-app" @($pkg) }
-                            "6" { Invoke-CliDispatch "stop-app" @($pkg) }
+                    if ($allTargets.Count -gt 0) {
+                        $serialIn = (Read-Host "Pick number, enter serial, 'auto' to reset, 'fix' for ADB Doctor, or Enter").Trim()
+                        if (-not [string]::IsNullOrWhiteSpace($serialIn)) {
+                            if ($serialIn -ieq "fix") {
+                                Invoke-CliDispatch "doctor" @()
+                            } elseif ($serialIn -match "^\d+$" -and [int]$serialIn -ge 1 -and [int]$serialIn -le $allTargets.Count) {
+                                $chosen = $allTargets[[int]$serialIn - 1]
+                                Invoke-CliDispatch "target" @($chosen.Serial)
+                            } else {
+                                Invoke-CliDispatch "target" @($serialIn)
+                            }
+                        }
+                    } else {
+                        $fixAns = (Read-Host "No devices found. Run ADB Doctor (restart server & check drivers)? (Y/n)").Trim()
+                        if ($fixAns -notmatch "^[nN]") {
+                            Invoke-CliDispatch "doctor" @()
                         }
                     }
                 }
-            }
-            "U" {
-                Invoke-CliDispatch "update" @()
-            }
-            "X" {
-                Invoke-CliDispatch "uninstall" @()
-                return
-            }
-            "G" {
-                if ($hasGui) {
-                    & (Join-Path $PSScriptRoot "gui.ps1")
+                "2" {
+                    Write-Host "  [1] System  [2] Recovery  [3] Bootloader  [4] Fastbootd  [5] Fastboot Reboot" -ForegroundColor Yellow
+                    $r = (Read-Host "Target").Trim()
+                    switch ($r) {
+                        "1" { Invoke-CliDispatch "reboot" @("system") }
+                        "2" { Invoke-CliDispatch "reboot" @("recovery") }
+                        "3" { Invoke-CliDispatch "reboot" @("bootloader") }
+                        "4" { Invoke-CliDispatch "reboot" @("fastbootd") }
+                        "5" { Invoke-CliDispatch "reboot" @("fb") }
+                    }
+                }
+                "3" {
+                    Write-Host "  [1] BL Status  [2] Unlock  [3] Relock  [4] Check Slot  [5] Slot A  [6] Slot B" -ForegroundColor Magenta
+                    $b = (Read-Host "Action").Trim()
+                    switch ($b) {
+                        "1" { Invoke-CliDispatch "bl-status" @() }
+                        "2" { Invoke-CliDispatch "unlock" @() }
+                        "3" { Invoke-CliDispatch "lock" @() }
+                        "4" { Invoke-CliDispatch "slot" @("get") }
+                        "5" { Invoke-CliDispatch "slot" @("a") }
+                        "6" { Invoke-CliDispatch "slot" @("b") }
+                    }
+                }
+                "4" {
+                    $path = Read-Host "APK file path"
+                    if (-not [string]::IsNullOrWhiteSpace($path)) { Invoke-CliDispatch "install" @($path) }
+                }
+                "5" {
+                    $path = Read-Host "ZIP file path"
+                    if (-not [string]::IsNullOrWhiteSpace($path)) { Invoke-CliDispatch "sideload" @($path) }
+                }
+                "6" {
+                    Write-Host "  Common partitions: recovery, boot, init_boot, vbmeta, vendor_boot, system, super" -ForegroundColor DarkGray
+                    $part = (Read-Host "Partition name").Trim()
+                    $path = Read-Host "IMG file path"
+                    if (-not [string]::IsNullOrWhiteSpace($part) -and -not [string]::IsNullOrWhiteSpace($path)) {
+                        Invoke-CliDispatch "flash" @($part, $path)
+                    }
+                }
+                "7" {
+                    Write-Host "  [1] Push file to device  [2] Pull file from device" -ForegroundColor White
+                    $t = (Read-Host "Action").Trim()
+                    if ($t -eq "1") {
+                        $lp = Read-Host "Local file path"
+                        $rd = (Read-Host "Remote folder (default /sdcard/Download/)").Trim()
+                        if (-not [string]::IsNullOrWhiteSpace($lp)) {
+                            if ([string]::IsNullOrWhiteSpace($rd)) { Invoke-CliDispatch "push" @($lp) }
+                            else { Invoke-CliDispatch "push" @($lp, $rd) }
+                        }
+                    } elseif ($t -eq "2") {
+                        $rp = (Read-Host "Remote file path (e.g. /sdcard/Download/test.txt)").Trim()
+                        if (-not [string]::IsNullOrWhiteSpace($rp)) { Invoke-CliDispatch "pull" @($rp) }
+                    }
+                }
+                "8" {
+                    Write-Host "  [1] Enable TCP/IP 5555  [2] Get Wi-Fi IP  [3] Connect  [4] Disconnect" -ForegroundColor Yellow
+                    $w = (Read-Host "Action").Trim()
+                    switch ($w) {
+                        "1" { Invoke-CliDispatch "tcpip" @("5555") }
+                        "2" { Invoke-CliDispatch "wifi-ip" @() }
+                        "3" {
+                            $ip = (Read-Host "Enter IP:Port (e.g. 192.168.1.10:5555)").Trim()
+                            if (-not [string]::IsNullOrWhiteSpace($ip)) { Invoke-CliDispatch "wifi-connect" @($ip) }
+                        }
+                        "4" {
+                            $ip = (Read-Host "Enter IP:Port (blank for all)").Trim()
+                            if ([string]::IsNullOrWhiteSpace($ip)) { Invoke-CliDispatch "wifi-disconnect" @() }
+                            else { Invoke-CliDispatch "wifi-disconnect" @($ip) }
+                        }
+                    }
+                }
+                "9" {
+                    $shellCmd = (Read-Host "adb shell").Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($shellCmd)) { Invoke-CliDispatch "shell" @($shellCmd) }
+                }
+                "10" {
+                    Write-Host "  [1] Device & Battery  [2] Show Display  [3] Set DPI  [4] Set Resolution" -ForegroundColor Cyan
+                    $d = (Read-Host "Action").Trim()
+                    switch ($d) {
+                        "1" {
+                            Invoke-CliDispatch "info" @()
+                            Invoke-CliDispatch "battery" @()
+                        }
+                        "2" { Invoke-CliDispatch "display" @() }
+                        "3" {
+                            $v = (Read-Host "Enter DPI (e.g. 420 or 'reset')").Trim()
+                            if (-not [string]::IsNullOrWhiteSpace($v)) { Invoke-CliDispatch "dpi" @($v) }
+                        }
+                        "4" {
+                            $v = (Read-Host "Enter WxH (e.g. 1080x2400 or 'reset')").Trim()
+                            if (-not [string]::IsNullOrWhiteSpace($v)) { Invoke-CliDispatch "resolution" @($v) }
+                        }
+                    }
+                }
+                "11" {
+                    Write-Host "  [1] Screen Capture  [2] Dump Logcat  [3] Launch Mirror (scrcpy)" -ForegroundColor Cyan
+                    $m = (Read-Host "Action").Trim()
+                    if ($m -eq "1") { Invoke-CliDispatch "screencap" @() }
+                    elseif ($m -eq "2") { Invoke-CliDispatch "logcat" @() }
+                    elseif ($m -eq "3") { Invoke-CliDispatch "mirror" @() }
+                }
+                "12" {
+                    Write-Host "  [1] List  [2] Disable  [3] Enable  [4] Uninstall U0  [5] Clear Data  [6] Force Stop" -ForegroundColor White
+                    $a = (Read-Host "Action").Trim()
+                    if ($a -eq "1") {
+                        $flt = (Read-Host "Filter keyword (blank for all)").Trim()
+                        Invoke-CliDispatch "apps" @($flt)
+                    } elseif ($a -in @("2", "3", "4", "5", "6")) {
+                        $pkg = (Read-Host "Package name").Trim()
+                        if (-not [string]::IsNullOrWhiteSpace($pkg)) {
+                            switch ($a) {
+                                "2" { Invoke-CliDispatch "disable-app" @($pkg) }
+                                "3" { Invoke-CliDispatch "enable-app" @($pkg) }
+                                "4" { Invoke-CliDispatch "uninstall-app" @($pkg) }
+                                "5" { Invoke-CliDispatch "clear-app" @($pkg) }
+                                "6" { Invoke-CliDispatch "stop-app" @($pkg) }
+                            }
+                        }
+                    }
+                }
+                "U" {
+                    Invoke-CliDispatch "update" @()
+                }
+                "X" {
+                    Invoke-CliDispatch "uninstall" @()
+                    return
+                }
+                "G" {
+                    if ($hasGui) {
+                        & (Join-Path $PSScriptRoot "gui.ps1")
+                        [void](Start-AdbDaemon)
+                    }
+                }
+                "0" {
+                    Write-Host "* You spared the terminal." -ForegroundColor Yellow
+                    return
+                }
+                default {
+                    Write-Host "* Invalid selection." -ForegroundColor Yellow
                 }
             }
-            "0" {
-                Write-Host "* You spared the terminal." -ForegroundColor Yellow
-                return
-            }
-            default {
-                Write-Host "* Invalid selection." -ForegroundColor Yellow
-            }
-        }
 
-        if ($sel.ToUpperInvariant() -ne "G") {
-            Write-Host ""
-            [void](Read-Host "Press Enter to continue")
+            if ($sel.ToUpperInvariant() -ne "G") {
+                Write-Host ""
+                [void](Read-Host "Press Enter to continue")
+            }
         }
+    } finally {
+        Stop-AdbDaemon
     }
 }
 

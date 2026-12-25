@@ -38,6 +38,7 @@ susie-adb [-s <serial>] <command> [args]
 | `susie-adb gui` | Launch DELTARUNE GUI |
 | `susie-adb cli` | Open interactive CLI menu |
 | `susie-adb status` | Scan connected ADB and Fastboot devices |
+| `susie-adb doctor` | Restart ADB server and check USB/ADB drivers |
 | `susie-adb target <serial\|auto>` | Pin target serial or reset to Auto |
 | `susie-adb reboot [mode]` | `system`, `recovery`, `bootloader`, `fastbootd`, `fb` |
 | `susie-adb bl-status` | Show `fastboot getvar all` |
@@ -59,7 +60,8 @@ susie-adb [-s <serial>] <command> [args]
 | `susie-adb resolution <WxH\|reset>` | Change or reset display resolution |
 | `susie-adb screencap [dir]` | Save screenshot PNG to `Screenshots/` |
 | `susie-adb logcat [dir]` | Dump system logcat to `Logs/` |
-| `susie-adb mirror` | Launch `scrcpy.exe` mirror |
+| `susie-adb mirror` | Launch `scrcpy.exe` mirror (auto-installs if missing) |
+| `susie-adb install-scrcpy` | Download latest official `scrcpy` for screen mirroring |
 | `susie-adb apps [filter]` | List system packages |
 | `susie-adb disable-app <pkg>` | Disable package for user 0 |
 | `susie-adb enable-app <pkg>` | Re-enable package |

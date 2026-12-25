@@ -19,19 +19,19 @@ if (-not [string]::IsNullOrWhiteSpace($docsDir)) {
 }
 
 $script:CandidateDirs = @($rawCandidates | Select-Object -Unique)
-$script:CurrentDir = ($script:CandidateDirs | Where-Object { Test-Path (Join-Path $_ "adb.exe") } | Select-Object -First 1)
+$script:CurrentDir = ($script:CandidateDirs | Where-Object { Test-Path (Join-Path $_ "adb.exe") -ErrorAction SilentlyContinue } | Select-Object -First 1)
 if (-not $script:CurrentDir) {
     $script:CurrentDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot } else { $locPath }
 }
 
 $script:AdbPath = Join-Path $script:CurrentDir "adb.exe"
-if (-not (Test-Path $script:AdbPath)) {
+if (-not (Test-Path $script:AdbPath -ErrorAction SilentlyContinue)) {
     $adbCmd = Get-Command "adb.exe" -ErrorAction SilentlyContinue
     if ($adbCmd) { $script:AdbPath = $adbCmd.Source }
 }
 
 $script:FastbootPath = Join-Path $script:CurrentDir "fastboot.exe"
-if (-not (Test-Path $script:FastbootPath)) {
+if (-not (Test-Path $script:FastbootPath -ErrorAction SilentlyContinue)) {
     $fbCmd = Get-Command "fastboot.exe" -ErrorAction SilentlyContinue
     if ($fbCmd) { $script:FastbootPath = $fbCmd.Source }
 }
@@ -43,8 +43,17 @@ if (-not (Get-Variable -Name SelectedFastbootSerial -Scope Script -ErrorAction S
 
 function Resolve-PowerShellHost {
     if ($script:CachedPowerShellHost) { return $script:CachedPowerShellHost }
-    if ($PSVersionTable.PSVersion.Major -ge 7 -and -not [string]::IsNullOrWhiteSpace($script:ExePathSelf) -and (Test-Path $script:ExePathSelf)) {
-        $script:CachedPowerShellHost = $script:ExePathSelf
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        if (-not [string]::IsNullOrWhiteSpace($script:ExePathSelf) -and ($script:ExePathSelf -notmatch "\\WindowsApps\\") -and (Test-Path $script:ExePathSelf -ErrorAction SilentlyContinue)) {
+            $script:CachedPowerShellHost = $script:ExePathSelf
+            return $script:CachedPowerShellHost
+        }
+        $aliasCmd = Get-Command "pwsh.exe" -ErrorAction SilentlyContinue
+        if ($aliasCmd -and $aliasCmd.Source) {
+            $script:CachedPowerShellHost = $aliasCmd.Source
+            return $script:CachedPowerShellHost
+        }
+        $script:CachedPowerShellHost = "pwsh.exe"
         return $script:CachedPowerShellHost
     }
 
@@ -84,10 +93,72 @@ function Resolve-ToolExecutable {
 }
 
 function Resolve-ScrcpyPath {
-    if (Test-Path $script:ScrcpyLocal) { return $script:ScrcpyLocal }
+    if (Test-Path $script:ScrcpyLocal -ErrorAction SilentlyContinue) { return $script:ScrcpyLocal }
+    if (-not [string]::IsNullOrWhiteSpace($script:ToolHomeDir)) {
+        $homeScrcpy = Join-Path $script:ToolHomeDir "scrcpy.exe"
+        if (Test-Path $homeScrcpy -ErrorAction SilentlyContinue) { return $homeScrcpy }
+    }
     $cmd = Get-Command "scrcpy.exe" -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return ""
+}
+
+function Install-ScrcpyPackage {
+    param([string]$TargetDir = "")
+    $destDir = if (-not [string]::IsNullOrWhiteSpace($TargetDir)) {
+        $TargetDir
+    } elseif (-not [string]::IsNullOrWhiteSpace($script:ToolHomeDir)) {
+        $script:ToolHomeDir
+    } else {
+        $script:CurrentDir
+    }
+    if (-not (Test-Path $destDir)) {
+        [void](New-Item -ItemType Directory -Path $destDir -Force)
+    }
+
+    $zipPath = Join-Path $env:TEMP ("thinhsusie_scrcpy_" + [guid]::NewGuid().ToString("N") + ".zip")
+    $extractDir = Join-Path $env:TEMP ("thinhsusie_scrcpy_extract_" + [guid]::NewGuid().ToString("N"))
+
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers @{ "User-Agent" = "ThinhSusieADB" }
+        $asset = $release.assets | Where-Object { $_.name -match "^scrcpy-win64-.*\.zip$" } | Select-Object -First 1
+        if (-not $asset -or [string]::IsNullOrWhiteSpace($asset.browser_download_url)) {
+            return [PSCustomObject]@{ Success = $false; Path = ""; Message = "Could not find scrcpy-win64 asset in latest release." }
+        }
+
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+        $scrcpyExeFound = Get-ChildItem -Path $extractDir -Filter "scrcpy.exe" -Recurse | Select-Object -First 1
+        if (-not $scrcpyExeFound) {
+            return [PSCustomObject]@{ Success = $false; Path = ""; Message = "scrcpy.exe not found inside downloaded archive." }
+        }
+
+        $srcFolder = $scrcpyExeFound.DirectoryName
+        $preserveIfExist = @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "fastboot.exe")
+        foreach ($item in (Get-ChildItem -Path $srcFolder)) {
+            $dstItem = Join-Path $destDir $item.Name
+            if (($preserveIfExist -contains $item.Name) -and (Test-Path $dstItem)) { continue }
+            Copy-Item -Path $item.FullName -Destination $dstItem -Recurse -Force
+        }
+
+        $finalExe = Join-Path $destDir "scrcpy.exe"
+        $script:ScrcpyLocal = $finalExe
+        return [PSCustomObject]@{
+            Success = $true
+            Path    = $finalExe
+            Message = "Installed scrcpy $($release.tag_name) to $destDir"
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Success = $false
+            Path    = ""
+            Message = "Failed to install scrcpy: $($_.Exception.Message)"
+        }
+    } finally {
+        Remove-Item -Path $zipPath, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Build-ToolArguments {
@@ -120,9 +191,9 @@ function Invoke-QuickProbe {
     param(
         [string]$ExePath,
         [string]$Arguments,
-        [int]$TimeoutMs = 1500
+        [int]$TimeoutMs = 5000
     )
-    if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path $ExePath)) { return "" }
+    if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path $ExePath -ErrorAction SilentlyContinue)) { return "" }
     try {
         $pinfo = New-Object System.Diagnostics.ProcessStartInfo
         $pinfo.FileName = $ExePath
@@ -140,11 +211,96 @@ function Invoke-QuickProbe {
             try { $proc.Kill() } catch {}
             return ""
         }
-        $proc.WaitForExit()
-        return ($outTask.Result + "`r`n" + $errTask.Result).Trim()
+        [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$outTask, [System.Threading.Tasks.Task]$errTask), 500)
+        $outStr = if ($outTask.IsCompleted) { $outTask.Result } else { "" }
+        $errStr = if ($errTask.IsCompleted) { $errTask.Result } else { "" }
+        return ($outStr + "`r`n" + $errStr).Trim()
     } catch {
         return ""
     }
+}
+
+function Start-AdbDaemon {
+    if ([string]::IsNullOrWhiteSpace($script:AdbPath) -or -not (Test-Path $script:AdbPath -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    try {
+        $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+        $pinfo.FileName = $script:AdbPath
+        $pinfo.Arguments = "start-server"
+        $pinfo.UseShellExecute = $false
+        $pinfo.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($pinfo)
+        if ($proc) { [void]$proc.WaitForExit(8000) }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Stop-AdbDaemon {
+    if (-not [string]::IsNullOrWhiteSpace($script:AdbPath) -and (Test-Path $script:AdbPath -ErrorAction SilentlyContinue)) {
+        try {
+            $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+            $pinfo.FileName = $script:AdbPath
+            $pinfo.Arguments = "kill-server"
+            $pinfo.UseShellExecute = $false
+            $pinfo.CreateNoWindow = $true
+            $proc = [System.Diagnostics.Process]::Start($pinfo)
+            if ($proc) { [void]$proc.WaitForExit(3000) }
+        } catch {}
+    }
+    try {
+        $adbTarget = $script:AdbPath
+        foreach ($p in @(Get-Process -Name "adb" -ErrorAction SilentlyContinue)) {
+            $matched = $false
+            try {
+                if (-not [string]::IsNullOrWhiteSpace($adbTarget) -and $p.Path -and ($p.Path -ieq $adbTarget)) {
+                    $matched = $true
+                }
+            } catch {
+                $matched = $true
+            }
+            if ($matched) {
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch {}
+}
+
+function Invoke-AdbDoctor {
+    $report = New-Object System.Collections.Generic.List[string]
+    $adbExists = (-not [string]::IsNullOrWhiteSpace($script:AdbPath)) -and (Test-Path $script:AdbPath -ErrorAction SilentlyContinue)
+    $report.Add("ADB Path: $script:AdbPath (Exists: $adbExists)")
+    if (-not $adbExists) {
+        $report.Add("Missing adb.exe. Re-run install.ps1 or place adb.exe in tool folder.")
+        return [PSCustomObject]@{ Success = $false; Report = ($report -join "`r`n") }
+    }
+
+    Stop-AdbDaemon
+    [void](Start-AdbDaemon)
+
+    $devOut = Invoke-QuickProbe -ExePath $script:AdbPath -Arguments "devices -l" -TimeoutMs 6000
+    $report.Add("adb devices -l:`r`n$(if ($devOut) { $devOut } else { '(empty output)' })")
+
+    try {
+        $pnp = @(Get-CimInstance -ClassName Win32_PnPEntity -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -match "ADB|Android|Fastboot|Bootloader|MTP" -or $_.Service -match "WinUsb|adb"
+        })
+        if ($pnp.Count -gt 0) {
+            $report.Add("Windows USB/ADB Devices:")
+            foreach ($dev in $pnp) {
+                $errTxt = if ($dev.ConfigManagerErrorCode -ne 0) { " [DRIVER ERROR Code $($dev.ConfigManagerErrorCode)]" } else { " [OK]" }
+                $report.Add("  - $($dev.Name) ($($dev.Status))$errTxt")
+            }
+        } else {
+            $report.Add("Windows USB/ADB Devices: None detected (check cable, USB port, or set USB mode to File Transfer/MTP).")
+        }
+    } catch {
+        $report.Add("Windows PnP check unavailable.")
+    }
+
+    return [PSCustomObject]@{ Success = $true; Report = ($report -join "`r`n") }
 }
 
 function Get-ConnectionStatus {
@@ -559,6 +715,7 @@ function Invoke-SelfUpdate {
     New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 
     try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         foreach ($f in $toUpdate) {
             $tmpFile = Join-Path $stageDir $f
             Invoke-WebRequest -Uri "$script:RepoRawUrl/$f" -OutFile $tmpFile -UseBasicParsing
@@ -584,6 +741,7 @@ function Invoke-SelfUpdate {
 }
 
 function Invoke-UninstallTool {
+    Stop-AdbDaemon
     $shortcutDirs = @(
         [Environment]::GetFolderPath("Desktop"),
         [Environment]::GetFolderPath("Programs")

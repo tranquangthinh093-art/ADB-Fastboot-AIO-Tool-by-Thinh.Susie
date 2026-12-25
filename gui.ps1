@@ -209,7 +209,7 @@ $form.Controls.Add($lblTarget)
 
 $cmbTarget = New-Object System.Windows.Forms.ComboBox
 $cmbTarget.Location = New-Object System.Drawing.Point(582, 45)
-$cmbTarget.Size = New-Object System.Drawing.Size(260, 24)
+$cmbTarget.Size = New-Object System.Drawing.Size(198, 24)
 $cmbTarget.Font = $fontSmall
 $cmbTarget.BackColor = $cPanelBg
 $cmbTarget.ForeColor = $cWeird
@@ -578,9 +578,28 @@ function Create-Button ($text, $x, $y, $w, $h, $action, $styleType = "normal", $
     return $btn
 }
 
-Create-Button "Scan" 848 44 72 26 {
+Create-Button "Scan" 786 44 62 26 {
     Update-ConnectionStatus $true
 } "weird" $true
+
+Create-Button "Fix ADB" 854 44 66 26 {
+    $script:isBusy = $true
+    Append-Log "* Running ADB Doctor (restart server & check USB drivers)...`r`n" $cWeird
+    $lblParty.Text = "SUSIE   LV 2   STATUS: ACTING..."
+    $lblParty.ForeColor = $cWeird
+    Update-HpBar 45 $cWeird
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $doc = Invoke-AdbDoctor
+        Append-Log "$($doc.Report)`r`n`r`n" $cWhite
+        Update-ConnectionStatus $false
+        $lblParty.Text = "SUSIE   LV 2   STATUS: READY"
+        $lblParty.ForeColor = $cSusie
+        Update-HpBar 100 $cSusie
+    } finally {
+        $script:isBusy = $false
+    }
+} "normal" $true
 
 Create-Button "Reboot Sys" 22  22 113 34 { [void](Run-LocalCommand "adb" "reboot") }
 Create-Button "Recovery"   141 22 113 34 { [void](Run-LocalCommand "adb" "reboot recovery") }
@@ -837,6 +856,37 @@ Create-Button "Screen Cap" 260 388 113 28 {
 } "normal" $true
 
 Create-Button "Mirror" 379 388 115 28 {
+    $scrcpyExe = Resolve-ScrcpyPath
+    if ([string]::IsNullOrWhiteSpace($scrcpyExe)) {
+        if (Show-DeltaruneDialog "MIRROR TOOL" "scrcpy.exe was not found.`r`n`r`nDownload latest official scrcpy from GitHub now?" $true) {
+            $script:isBusy = $true
+            Append-Log "* Downloading official scrcpy...`r`n" $cWeird
+            $lblParty.Text = "SUSIE  LV 2  STATUS: LOADING"
+            $lblParty.ForeColor = $cWeird
+            Update-HpBar 45 $cWeird
+            [System.Windows.Forms.Application]::DoEvents()
+            try {
+                $inst = Install-ScrcpyPackage
+                if ($inst.Success) {
+                    Append-Log "* $($inst.Message)`r`n" $cYellow
+                    $lblParty.Text = "SUSIE   LV 2   STATUS: READY"
+                    $lblParty.ForeColor = $cSusie
+                    Update-HpBar 100 $cSusie
+                } else {
+                    Play-Sfx "warn"
+                    Append-Log "* $($inst.Message)`r`n`r`n" $cYellow
+                    $lblParty.Text = "SUSIE   LV 2   STATUS: HURT!"
+                    $lblParty.ForeColor = $cYellow
+                    Update-HpBar 25 $cYellow
+                    return
+                }
+            } finally {
+                $script:isBusy = $false
+            }
+        } else {
+            return
+        }
+    }
     $res = Start-PhoneMirror
     if ($res.Success) {
         Append-Log "* $($res.Message)`r`n`r`n" $cWeird
@@ -1055,6 +1105,12 @@ $connTimer.Add_Tick({
 })
 
 $form.Add_Shown({
+    $lblParty.Text = "SUSIE  LV 2  STATUS: ADB INIT"
+    $lblParty.ForeColor = $cWeird
+    [System.Windows.Forms.Application]::DoEvents()
+    [void](Start-AdbDaemon)
+    $lblParty.Text = "SUSIE   LV 2   STATUS: READY"
+    $lblParty.ForeColor = $cSusie
     Update-ConnectionStatus $false
     $connTimer.Start()
 })
@@ -1062,6 +1118,7 @@ $form.Add_Shown({
 $form.Add_FormClosed({
     $connTimer.Stop()
     $connTimer.Dispose()
+    Stop-AdbDaemon
     $fontGame.Dispose()
     $fontSmall.Dispose()
     $fontLog.Dispose()

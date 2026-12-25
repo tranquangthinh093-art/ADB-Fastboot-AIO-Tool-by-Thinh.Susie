@@ -1,10 +1,12 @@
 param(
     [ValidateSet("", "cli", "gui", "both")]
     [string]$Mode = "",
-    [switch]$Uninstall
+    [switch]$Uninstall,
+    [switch]$WithScrcpy
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $repoRaw = "https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main"
 $localAppBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -125,20 +127,59 @@ if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
     }
 }
 
-function Resolve-PreferredPowerShell {
-    if ($PSVersionTable.PSVersion.Major -ge 7) {
-        $selfExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-        if (-not [string]::IsNullOrWhiteSpace($selfExe) -and (Test-Path $selfExe)) {
-            return $selfExe
+$hasScrcpy = (Test-Path (Join-Path $installDir "scrcpy.exe")) -or ($null -ne (Get-Command "scrcpy.exe" -ErrorAction SilentlyContinue))
+if (-not $hasScrcpy) {
+    $downloadScrcpy = $WithScrcpy.IsPresent
+    if (-not $downloadScrcpy -and [string]::IsNullOrWhiteSpace($Mode)) {
+        $scAns = (Read-Host "Install scrcpy for Phone Screen Mirroring? (Y/n)").Trim()
+        $downloadScrcpy = ($scAns -notmatch "^[nN]")
+    }
+    if ($downloadScrcpy) {
+        $scZip = Join-Path $env:TEMP "thinhsusie_scrcpy.zip"
+        $scExtract = Join-Path $env:TEMP "thinhsusie_scrcpy_extract"
+        try {
+            Write-Host "Downloading latest official scrcpy from GitHub..." -ForegroundColor Cyan
+            $scRel = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers @{ "User-Agent" = "ThinhSusieADB" }
+            $scAsset = $scRel.assets | Where-Object { $_.name -match "^scrcpy-win64-.*\.zip$" } | Select-Object -First 1
+            if ($scAsset -and $scAsset.browser_download_url) {
+                Invoke-WebRequest -Uri $scAsset.browser_download_url -OutFile $scZip -UseBasicParsing
+                if (Test-Path $scExtract) { Remove-Item $scExtract -Recurse -Force }
+                Expand-Archive -Path $scZip -DestinationPath $scExtract -Force
+                $scExe = Get-ChildItem -Path $scExtract -Filter "scrcpy.exe" -Recurse | Select-Object -First 1
+                if ($scExe) {
+                    $preserve = @("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "fastboot.exe")
+                    foreach ($item in (Get-ChildItem -Path $scExe.DirectoryName)) {
+                        $dstItem = Join-Path $installDir $item.Name
+                        if (($preserve -contains $item.Name) -and (Test-Path $dstItem)) { continue }
+                        Copy-Item -Path $item.FullName -Destination $dstItem -Recurse -Force
+                    }
+                    Write-Host "Installed scrcpy $($scRel.tag_name)." -ForegroundColor Green
+                }
+            }
+        } catch {
+            Write-Host "Warning: Could not download scrcpy ($($_.Exception.Message))." -ForegroundColor Yellow
+        } finally {
+            Remove-Item -Path $scZip, $scExtract -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
+}
+
+function Resolve-PreferredPowerShell {
     $candidates = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
         $pf7 = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
-        if (Test-Path $pf7) { $candidates.Add($pf7) }
+        if (Test-Path $pf7 -ErrorAction SilentlyContinue) { $candidates.Add($pf7) }
     }
     foreach ($cmd in @(Get-Command "pwsh.exe" -All -ErrorAction SilentlyContinue)) {
-        if ($cmd.Source -and (Test-Path $cmd.Source)) { $candidates.Add($cmd.Source) }
+        if ($cmd.Source -and ($cmd.Source -notmatch "\\WindowsApps\\Microsoft\.PowerShell_") -and (Test-Path $cmd.Source -ErrorAction SilentlyContinue)) {
+            $candidates.Add($cmd.Source)
+        }
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $selfExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if (-not [string]::IsNullOrWhiteSpace($selfExe) -and ($selfExe -notmatch "\\WindowsApps\\") -and (Test-Path $selfExe -ErrorAction SilentlyContinue)) {
+            $candidates.Add($selfExe)
+        }
     }
     foreach ($cand in ($candidates | Select-Object -Unique)) {
         try {

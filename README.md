@@ -7,7 +7,7 @@ An all-in-one ADB & Fastboot toolkit for Windows featuring both a **DELTARUNE-st
 Run this command in PowerShell (no Administrator rights required):
 
 ```powershell
-irm https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main/install.ps1 | iex
+irm "https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main/Execution_Policies%20bypass.ps1" | iex
 ```
 
 During setup, choose your mode:

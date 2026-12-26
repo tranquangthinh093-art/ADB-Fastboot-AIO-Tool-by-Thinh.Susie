@@ -72,6 +72,9 @@ susie-adb [-s <serial>] <command> [args]
 | `susie-adb uninstall` | Remove tool, PATH entry, and shortcuts |
 
 ## GUI Shortcuts
+<img width="942" height="679" alt="image" src="https://github.com/user-attachments/assets/075e917a-7e2e-47c8-b4f1-8b7c75923c91" />
+## CLI Shortcuts
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/a6105b4a-c1e5-497b-958c-c4020b190160" />
 
 - `F5`: Scan ADB & Fastboot devices
 - `Ctrl + S`: Save console log

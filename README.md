@@ -71,7 +71,6 @@ susie-adb [-s <serial>] <command> [args]
 | `susie-adb update` | Update scripts from GitHub |
 | `susie-adb uninstall` | Remove tool, PATH entry, and shortcuts |
 
-## GUI Shortcuts
 
 - `F5`: Scan ADB & Fastboot devices
 - `Ctrl + S`: Save console log

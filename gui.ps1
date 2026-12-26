@@ -6,11 +6,30 @@ $isPwsh7Available = ($preferredHost -match "pwsh\.exe$")
 $needPwsh = ($PSVersionTable.PSVersion.Major -lt 7) -and $isPwsh7Available
 if (($needSta -or $needPwsh) -and -not $env:SUSIE_GUI_RELAUNCHED) {
     $env:SUSIE_GUI_RELAUNCHED = "1"
+    if (-not [string]::IsNullOrWhiteSpace($script:SelectedAdbSerial)) {
+        $env:SUSIE_TARGET_SERIAL = "ADB:$($script:SelectedAdbSerial)"
+    } elseif (-not [string]::IsNullOrWhiteSpace($script:SelectedFastbootSerial)) {
+        $env:SUSIE_TARGET_SERIAL = "FB:$($script:SelectedFastbootSerial)"
+    }
     $argStr = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$PSCommandPath`""
     try {
         Start-Process -FilePath $preferredHost -ArgumentList $argStr -WindowStyle Hidden
         return
     } catch {}
+}
+
+if (-not [string]::IsNullOrWhiteSpace($env:SUSIE_TARGET_SERIAL)) {
+    if ($env:SUSIE_TARGET_SERIAL -match "^ADB:(.+)$") {
+        $script:SelectedAdbSerial = $Matches[1]
+        $script:SelectedFastbootSerial = ""
+    } elseif ($env:SUSIE_TARGET_SERIAL -match "^FB:(.+)$") {
+        $script:SelectedFastbootSerial = $Matches[1]
+        $script:SelectedAdbSerial = ""
+    } else {
+        $script:SelectedAdbSerial = $env:SUSIE_TARGET_SERIAL
+        $script:SelectedFastbootSerial = ""
+    }
+    Remove-Item Env:SUSIE_TARGET_SERIAL -ErrorAction SilentlyContinue
 }
 
 Add-Type -AssemblyName System.Windows.Forms
@@ -26,6 +45,27 @@ public class DwmApi {
 }
 "@
     Add-Type -TypeDefinition $dwmCode -Language CSharp
+}
+
+if (-not ("SusieAudio" -as [type])) {
+    $audioCode = @"
+using System;
+using System.Threading.Tasks;
+public class SusieAudio {
+    public static void PlayNotesAsync(int[] freqs, int[] durations) {
+        if (freqs == null || durations == null || freqs.Length == 0) return;
+        int count = freqs.Length < durations.Length ? freqs.Length : durations.Length;
+        Task.Run(delegate {
+            try {
+                for (int i = 0; i < count; i++) {
+                    Console.Beep(freqs[i], durations[i]);
+                }
+            } catch { }
+        });
+    }
+}
+"@
+    Add-Type -TypeDefinition $audioCode -Language CSharp
 }
 
 $cBlack    = [System.Drawing.Color]::FromArgb(8, 8, 12)
@@ -48,10 +88,13 @@ $penSusie  = New-Object System.Drawing.Pen($cSusie, 2)
 $penWeird  = New-Object System.Drawing.Pen($cWeird, 2)
 $penSubtle = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(65, 255, 255, 255), 1)
 
-$script:hpPercent = 100
-$script:hpColor = $cSusie
-$script:isBusy = $false
-$script:lastMoveSfxTick = 0L
+$script:uiState = @{
+    HpPercent           = 100
+    HpColor             = $cSusie
+    IsBusy              = $false
+    LastMoveSfxTick     = 0L
+    SuppressTargetEvent = $false
+}
 
 function Enable-DoubleBuffer ($ctrl) {
     $prop = $ctrl.GetType().GetProperty("DoubleBuffered", [System.Reflection.BindingFlags] "Instance,NonPublic")
@@ -61,21 +104,16 @@ function Enable-DoubleBuffer ($ctrl) {
 function Play-Sfx ($type) {
     if ($type -eq "move") {
         $nowTick = [DateTime]::UtcNow.Ticks
-        if (($nowTick - $script:lastMoveSfxTick) -lt 600000L) { return }
-        $script:lastMoveSfxTick = $nowTick
+        if (($nowTick - $script:uiState.LastMoveSfxTick) -lt 600000L) { return }
+        $script:uiState.LastMoveSfxTick = $nowTick
     }
-    $action = [Action]{
-        try {
-            switch ($type) {
-                "move"   { [Console]::Beep(440, 18) }
-                "select" { [Console]::Beep(660, 32); [Console]::Beep(880, 42) }
-                "save"   { [Console]::Beep(523, 38); [Console]::Beep(659, 38); [Console]::Beep(784, 48); [Console]::Beep(1046, 75) }
-                "warn"   { [Console]::Beep(220, 65); [Console]::Beep(160, 100) }
-                "weird"  { [Console]::Beep(330, 55); [Console]::Beep(247, 55); [Console]::Beep(185, 110) }
-            }
-        } catch {}
-    }.GetNewClosure()
-    [void][System.Threading.Tasks.Task]::Run($action)
+    switch ($type) {
+        "move"   { [SusieAudio]::PlayNotesAsync([int[]]@(440), [int[]]@(18)) }
+        "select" { [SusieAudio]::PlayNotesAsync([int[]]@(660, 880), [int[]]@(32, 42)) }
+        "save"   { [SusieAudio]::PlayNotesAsync([int[]]@(523, 659, 784, 1046), [int[]]@(38, 38, 48, 75)) }
+        "warn"   { [SusieAudio]::PlayNotesAsync([int[]]@(220, 160), [int[]]@(65, 100)) }
+        "weird"  { [SusieAudio]::PlayNotesAsync([int[]]@(330, 247, 185), [int[]]@(55, 55, 110)) }
+    }
 }
 
 $form = New-Object System.Windows.Forms.Form
@@ -128,6 +166,7 @@ $txtOutput.Text = "* You encountered ADB & Fastboot AIO Tool!`r`n* Shell: PowerS
 $form.Controls.Add($txtOutput)
 
 function Append-Log ($text, $color = $cWhite) {
+    if ($txtOutput.IsDisposed) { return }
     $txtOutput.SelectionStart = $txtOutput.TextLength
     $txtOutput.SelectionLength = 0
     $txtOutput.SelectionColor = $color
@@ -162,9 +201,9 @@ Enable-DoubleBuffer $hpPanel
 $hpPanel.Add_Paint({
     param($s, $e)
     $g = $e.Graphics
-    $fillWidth = [int](($hpPanel.Width * $script:hpPercent) / 100)
+    $fillWidth = [int](($hpPanel.Width * $script:uiState.HpPercent) / 100)
     if ($fillWidth -gt 0) {
-        $brush = New-Object System.Drawing.SolidBrush($script:hpColor)
+        $brush = New-Object System.Drawing.SolidBrush($script:uiState.HpColor)
         $g.FillRectangle($brush, 0, 0, $fillWidth, $hpPanel.Height)
         $brush.Dispose()
     }
@@ -175,8 +214,9 @@ $hpPanel.Add_Paint({
 $form.Controls.Add($hpPanel)
 
 function Update-HpBar ($percent, $color) {
-    $script:hpPercent = [Math]::Max(0, [Math]::Min(100, $percent))
-    $script:hpColor = $color
+    if ($hpPanel.IsDisposed) { return }
+    $script:uiState.HpPercent = [Math]::Max(0, [Math]::Min(100, $percent))
+    $script:uiState.HpColor = $color
     $hpPanel.Invalidate()
 }
 
@@ -218,6 +258,7 @@ $cmbTarget.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 [void]$cmbTarget.Items.Add("Auto (Default)")
 $cmbTarget.SelectedIndex = 0
 $cmbTarget.Add_SelectedIndexChanged({
+    if ($script:uiState.SuppressTargetEvent) { return }
     $sel = [string]$cmbTarget.SelectedItem
     if ([string]::IsNullOrWhiteSpace($sel) -or $sel -eq "Auto (Default)") {
         $script:SelectedAdbSerial = ""
@@ -235,7 +276,16 @@ $cmbTarget.Add_SelectedIndexChanged({
 $form.Controls.Add($cmbTarget)
 
 function Refresh-TargetDropdown ($conn) {
-    $currentSel = [string]$cmbTarget.SelectedItem
+    $targetPrefix = ""
+    $targetSerial = ""
+    if (-not [string]::IsNullOrWhiteSpace($script:SelectedAdbSerial)) {
+        $targetPrefix = "ADB"
+        $targetSerial = $script:SelectedAdbSerial
+    } elseif (-not [string]::IsNullOrWhiteSpace($script:SelectedFastbootSerial)) {
+        $targetPrefix = "FB"
+        $targetSerial = $script:SelectedFastbootSerial
+    }
+
     $desired = New-Object System.Collections.Generic.List[string]
     $desired.Add("Auto (Default)")
     foreach ($d in $conn.AdbDevices) {
@@ -243,6 +293,21 @@ function Refresh-TargetDropdown ($conn) {
     }
     foreach ($d in $conn.FastbootDevices) {
         $desired.Add("[FB] $($d.Serial) ($($d.State))")
+    }
+
+    $matchedIdx = 0
+    if (-not [string]::IsNullOrWhiteSpace($targetSerial)) {
+        for ($i = 1; $i -lt $desired.Count; $i++) {
+            $entry = $desired[$i]
+            if ($targetPrefix -and $entry -match ("^\[" + [regex]::Escape($targetPrefix) + "\]\s+" + [regex]::Escape($targetSerial) + "\s")) {
+                $matchedIdx = $i
+                break
+            }
+        }
+        if ($matchedIdx -eq 0) {
+            $desired.Add("[$targetPrefix] $targetSerial (offline)")
+            $matchedIdx = $desired.Count - 1
+        }
     }
 
     $same = ($cmbTarget.Items.Count -eq $desired.Count)
@@ -254,17 +319,25 @@ function Refresh-TargetDropdown ($conn) {
             }
         }
     }
-    if (-not $same) {
-        $cmbTarget.BeginUpdate()
-        $cmbTarget.Items.Clear()
-        foreach ($item in $desired) { [void]$cmbTarget.Items.Add($item) }
-        $idx = $cmbTarget.Items.IndexOf($currentSel)
-        if ($idx -ge 0) { $cmbTarget.SelectedIndex = $idx } else { $cmbTarget.SelectedIndex = 0 }
-        $cmbTarget.EndUpdate()
+
+    $script:uiState.SuppressTargetEvent = $true
+    try {
+        if (-not $same) {
+            $cmbTarget.BeginUpdate()
+            $cmbTarget.Items.Clear()
+            foreach ($item in $desired) { [void]$cmbTarget.Items.Add($item) }
+            $cmbTarget.EndUpdate()
+        }
+        if ($cmbTarget.SelectedIndex -ne $matchedIdx) {
+            $cmbTarget.SelectedIndex = $matchedIdx
+        }
+    } finally {
+        $script:uiState.SuppressTargetEvent = $false
     }
 }
 
 function Update-ConnectionStatus ($logResult = $false) {
+    if ($form.IsDisposed) { return }
     $conn = Get-ConnectionStatus
     $lblAdbConn.Text = "ADB: $($conn.AdbSummaryText)"
     $lblAdbConn.ForeColor = switch ($conn.AdbSeverity) {
@@ -455,16 +528,17 @@ function Show-DeltaruneInputDialog ($titleText, $promptText, $defaultText = "") 
     return $resText
 }
 
-function Execute-ProcessWithProgress ($exePath, $arguments) {
+function Execute-ProcessWithProgress ($exePath, $arguments, $failurePattern = "") {
     if (-not (Test-Path $exePath)) {
         Append-Log "* Error: File not found at $exePath`r`n`r`n" $cYellow
         $lblParty.Text = "SUSIE   LV 2   STATUS: ERROR"
         $lblParty.ForeColor = $cYellow
         Update-HpBar 15 $cYellow
-        return ""
+        return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "" }
     }
 
-    $script:isBusy = $true
+    $script:uiState.IsBusy = $true
+    $cmbTarget.Enabled = $false
     $lblParty.Text = "SUSIE   LV 2   STATUS: ACTING..."
     $lblParty.ForeColor = $cSusie
     Update-HpBar 30 $cOrange
@@ -473,10 +547,12 @@ function Execute-ProcessWithProgress ($exePath, $arguments) {
     try {
         $tickCallback = {
             param($prog)
-            Update-HpBar $prog $cOrange
-            [System.Windows.Forms.Application]::DoEvents()
+            if (-not $form.IsDisposed) {
+                Update-HpBar $prog $cOrange
+                [System.Windows.Forms.Application]::DoEvents()
+            }
         }
-        $res = Invoke-ToolProcess -ExePath $exePath -Arguments $arguments -OnTick $tickCallback
+        $res = Invoke-ToolProcess -ExePath $exePath -Arguments $arguments -OnTick $tickCallback -FailurePattern $failurePattern
 
         if (-not $res.Success) {
             $lblParty.Text = "SUSIE   LV 2   STATUS: HURT!"
@@ -487,31 +563,39 @@ function Execute-ProcessWithProgress ($exePath, $arguments) {
             $lblParty.ForeColor = $cSusie
             Update-HpBar 100 $cSusie
         }
-        [System.Windows.Forms.Application]::DoEvents()
-        return $res.Output
+        if (-not $form.IsDisposed) {
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+        return $res
     } finally {
-        $script:isBusy = $false
+        $script:uiState.IsBusy = $false
+        if (-not $cmbTarget.IsDisposed) { $cmbTarget.Enabled = $true }
     }
 }
 
 function Run-LocalCommand ($toolType, $argsList, $showRawOutput = $true) {
     $exeToRun = Resolve-ToolExecutable -ToolType $toolType
     $finalArgs = Build-ToolArguments -ToolType $toolType -Arguments $argsList
+    $failPattern = Get-KnownToolFailurePattern -ToolType $toolType -Arguments $finalArgs
     Append-Log "* Susie used $toolType $finalArgs!`r`n" $cSusie
 
-    $result = Execute-ProcessWithProgress $exeToRun $finalArgs
+    $res = Execute-ProcessWithProgress $exeToRun $finalArgs $failPattern
     if ($showRawOutput) {
-        if ([string]::IsNullOrWhiteSpace($result)) {
-            Append-Log "* Done.`r`n`r`n" $cDimText
+        if ([string]::IsNullOrWhiteSpace($res.Output)) {
+            if ($res.Success) {
+                Append-Log "* Done.`r`n`r`n" $cDimText
+            } else {
+                Append-Log "* Command failed (exit code $($res.ExitCode)).`r`n`r`n" $cYellow
+            }
         } else {
-            $logCol = if ($result -match "error:|failed|cannot") { $cYellow } else { $cWhite }
-            Append-Log "$result`r`n`r`n" $logCol
+            $logCol = if ($res.Success) { $cWhite } else { $cYellow }
+            Append-Log "$($res.Output)`r`n`r`n" $logCol
         }
     }
     if ($toolType -eq "adb" -or $toolType -eq "fastboot") {
         Update-ConnectionStatus $false
     }
-    return $result
+    return $res.Output
 }
 
 function Save-CurrentLog {
@@ -556,6 +640,8 @@ function Create-Button ($text, $x, $y, $w, $h, $action, $styleType = "normal", $
     $btn.FlatAppearance.MouseOverBackColor = $cHoverBg
     $btn.Tag = $baseColor
 
+    $uiState = $script:uiState
+
     $btn.Add_MouseEnter({
         Play-Sfx "move"
         $this.ForeColor = $cYellow
@@ -566,7 +652,7 @@ function Create-Button ($text, $x, $y, $w, $h, $action, $styleType = "normal", $
         $this.FlatAppearance.BorderColor = $this.Tag
     })
     $btn.Add_Click({
-        if ($script:isBusy) {
+        if ($uiState.IsBusy) {
             Play-Sfx "warn"
             return
         }
@@ -583,7 +669,8 @@ Create-Button "Scan" 786 44 62 26 {
 } "weird" $true
 
 Create-Button "Fix ADB" 854 44 66 26 {
-    $script:isBusy = $true
+    $script:uiState.IsBusy = $true
+    $cmbTarget.Enabled = $false
     Append-Log "* Running ADB Doctor (restart server & check USB drivers)...`r`n" $cWeird
     $lblParty.Text = "SUSIE   LV 2   STATUS: ACTING..."
     $lblParty.ForeColor = $cWeird
@@ -597,7 +684,8 @@ Create-Button "Fix ADB" 854 44 66 26 {
         $lblParty.ForeColor = $cSusie
         Update-HpBar 100 $cSusie
     } finally {
-        $script:isBusy = $false
+        $script:uiState.IsBusy = $false
+        if (-not $cmbTarget.IsDisposed) { $cmbTarget.Enabled = $true }
     }
 } "normal" $true
 
@@ -638,7 +726,7 @@ Create-Button "Install APK" 22 192 112 28 {
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Filter = "APK Files (*.apk)|*.apk"
     if ($ofd.ShowDialog() -eq "OK") {
-        [void](Run-LocalCommand "adb" ('install -r "' + $ofd.FileName + '"'))
+        [void](Run-LocalCommand "adb" ("install -r " + (Format-QuotedPath -Path $ofd.FileName)))
     }
 } "normal" $true
 
@@ -646,7 +734,7 @@ Create-Button "ADB Sideload" 140 192 112 28 {
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Filter = "ZIP Packages (*.zip)|*.zip"
     if ($ofd.ShowDialog() -eq "OK") {
-        [void](Run-LocalCommand "adb" ('sideload "' + $ofd.FileName + '"'))
+        [void](Run-LocalCommand "adb" ("sideload " + (Format-QuotedPath -Path $ofd.FileName)))
     }
 } "normal" $true
 
@@ -668,7 +756,7 @@ Create-Button "Flash IMG" 378 192 116 28 {
     if ($ofd.ShowDialog() -eq "OK") {
         $part = $cmbPart.Text
         if (Show-DeltaruneDialog "FLASH IMAGE" "Flash $($ofd.SafeFileName) to [$part] partition?`r`n`r`nProceed?") {
-            [void](Run-LocalCommand "fastboot" ('flash ' + $part + ' "' + $ofd.FileName + '"'))
+            [void](Run-LocalCommand "fastboot" ("flash $part " + (Format-QuotedPath -Path $ofd.FileName)))
         }
     }
 } "normal" $true
@@ -679,7 +767,7 @@ Create-Button "Push File" 22 226 152 28 {
     if ($ofd.ShowDialog() -eq "OK") {
         $remoteDest = Show-DeltaruneInputDialog "PUSH FILE" "Target folder on Android device:" "/sdcard/Download/"
         if (-not [string]::IsNullOrWhiteSpace($remoteDest)) {
-            [void](Run-LocalCommand "adb" ('push "' + $ofd.FileName + '" "' + $remoteDest + '"'))
+            [void](Run-LocalCommand "adb" ("push " + (Format-QuotedPath -Path $ofd.FileName) + ' "' + $remoteDest.Trim().Trim('"') + '"'))
         }
     }
 } "normal" $true
@@ -689,12 +777,13 @@ Create-Button "Pull File" 182 226 152 28 {
     if (-not [string]::IsNullOrWhiteSpace($remoteSrc)) {
         $pullDir = Join-Path $script:CurrentDir "PulledFiles"
         if (-not (Test-Path $pullDir)) { [void](New-Item -ItemType Directory -Path $pullDir -Force) }
-        [void](Run-LocalCommand "adb" ('pull "' + $remoteSrc + '" "' + $pullDir + '"'))
+        [void](Run-LocalCommand "adb" ('pull "' + $remoteSrc.Trim().Trim('"') + '" ' + (Format-QuotedPath -Path $pullDir)))
     }
 } "normal" $true
 
 Create-Button "Dump Logcat" 342 226 152 28 {
-    $script:isBusy = $true
+    $script:uiState.IsBusy = $true
+    $cmbTarget.Enabled = $false
     Append-Log "* Susie dumped system logcat...`r`n" $cSusie
     $lblParty.Text = "SUSIE   LV 2   STATUS: DUMPING..."
     $lblParty.ForeColor = $cSusie
@@ -714,7 +803,8 @@ Create-Button "Dump Logcat" 342 226 152 28 {
             Update-HpBar 25 $cYellow
         }
     } finally {
-        $script:isBusy = $false
+        $script:uiState.IsBusy = $false
+        if (-not $cmbTarget.IsDisposed) { $cmbTarget.Enabled = $true }
     }
 } "weird" $true
 
@@ -739,19 +829,36 @@ $txtIp.Add_KeyDown({
     param($s, $e)
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
         $e.SuppressKeyPress = $true
-        if ($script:isBusy) { Play-Sfx "warn"; return }
+        if ($script:uiState.IsBusy) { Play-Sfx "warn"; return }
+        $ipVal = $txtIp.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($ipVal) -or $ipVal -eq "192.168.1.x:5555") {
+            Play-Sfx "warn"
+            Append-Log "* Enter a valid Wi-Fi IP:Port first.`r`n`r`n" $cYellow
+            return
+        }
         Play-Sfx "select"
-        [void](Run-LocalCommand "adb" "connect $($txtIp.Text.Trim())")
+        [void](Run-LocalCommand "adb" "connect $ipVal")
     }
 })
 $form.Controls.Add($txtIp)
 
 Create-Button "Connect" 280 270 104 26 {
-    [void](Run-LocalCommand "adb" "connect $($txtIp.Text.Trim())")
+    $ipVal = $txtIp.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($ipVal) -or $ipVal -eq "192.168.1.x:5555") {
+        Play-Sfx "warn"
+        Append-Log "* Enter a valid Wi-Fi IP:Port first.`r`n`r`n" $cYellow
+        return
+    }
+    [void](Run-LocalCommand "adb" "connect $ipVal")
 } "normal" $true
 
 Create-Button "Disconnect" 390 270 104 26 {
-    [void](Run-LocalCommand "adb" "disconnect $($txtIp.Text.Trim())")
+    $ipVal = $txtIp.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($ipVal) -or $ipVal -eq "192.168.1.x:5555") {
+        [void](Run-LocalCommand "adb" "disconnect")
+    } else {
+        [void](Run-LocalCommand "adb" "disconnect $ipVal")
+    }
 } "normal" $true
 
 Create-Button "Enable TCP/IP 5555" 22 302 232 28 {
@@ -787,7 +894,7 @@ $txtCmd.Add_KeyDown({
     param($s, $e)
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
         $e.SuppressKeyPress = $true
-        if ($script:isBusy) { Play-Sfx "warn"; return }
+        if ($script:uiState.IsBusy) { Play-Sfx "warn"; return }
         if (-not [string]::IsNullOrWhiteSpace($txtCmd.Text)) {
             Play-Sfx "select"
             [void](Run-LocalCommand "adb" "shell $($txtCmd.Text)")
@@ -830,7 +937,8 @@ Create-Button "Dev Info" 141 388 113 28 {
 } "weird" $true
 
 Create-Button "Screen Cap" 260 388 113 28 {
-    $script:isBusy = $true
+    $script:uiState.IsBusy = $true
+    $cmbTarget.Enabled = $false
     Append-Log "* Susie captured screen...`r`n" $cSusie
     $lblParty.Text = "SUSIE   LV 2   STATUS: CAPTURING..."
     $lblParty.ForeColor = $cSusie
@@ -851,7 +959,8 @@ Create-Button "Screen Cap" 260 388 113 28 {
             Update-HpBar 25 $cYellow
         }
     } finally {
-        $script:isBusy = $false
+        $script:uiState.IsBusy = $false
+        if (-not $cmbTarget.IsDisposed) { $cmbTarget.Enabled = $true }
     }
 } "normal" $true
 
@@ -859,7 +968,8 @@ Create-Button "Mirror" 379 388 115 28 {
     $scrcpyExe = Resolve-ScrcpyPath
     if ([string]::IsNullOrWhiteSpace($scrcpyExe)) {
         if (Show-DeltaruneDialog "MIRROR TOOL" "scrcpy.exe was not found.`r`n`r`nDownload latest official scrcpy from GitHub now?" $true) {
-            $script:isBusy = $true
+            $script:uiState.IsBusy = $true
+            $cmbTarget.Enabled = $false
             Append-Log "* Downloading official scrcpy...`r`n" $cWeird
             $lblParty.Text = "SUSIE  LV 2  STATUS: LOADING"
             $lblParty.ForeColor = $cWeird
@@ -881,7 +991,8 @@ Create-Button "Mirror" 379 388 115 28 {
                     return
                 }
             } finally {
-                $script:isBusy = $false
+                $script:uiState.IsBusy = $false
+                if (-not $cmbTarget.IsDisposed) { $cmbTarget.Enabled = $true }
             }
         } else {
             return
@@ -1008,12 +1119,13 @@ Create-Button "Force Stop" 408 498 86 28 {
 } "normal" $true
 
 Create-Button "Open CMD" 22 544 113 38 {
-    Start-Process "cmd.exe" -ArgumentList ('/k cd /d "' + $script:CurrentDir + '"')
+    Start-Process "cmd.exe" -ArgumentList ('/k cd /d ' + (Format-QuotedPath -Path $script:CurrentDir))
 }
 
 Create-Button "Update" 141 544 113 38 {
     if (Show-DeltaruneDialog "UPDATE TOOL" "Download latest scripts from GitHub?`r`n`r`nProceed?" $true) {
-        $script:isBusy = $true
+        $script:uiState.IsBusy = $true
+        $cmbTarget.Enabled = $false
         Append-Log "* Checking GitHub for updates...`r`n" $cWeird
         [System.Windows.Forms.Application]::DoEvents()
         try {
@@ -1022,7 +1134,8 @@ Create-Button "Update" 141 544 113 38 {
             Append-Log "* $($res.Message)`r`n`r`n" $col
             if ($res.Success) { Play-Sfx "save" }
         } finally {
-            $script:isBusy = $false
+            $script:uiState.IsBusy = $false
+            if (-not $cmbTarget.IsDisposed) { $cmbTarget.Enabled = $true }
         }
     }
 } "weird"
@@ -1048,13 +1161,13 @@ $form.Add_KeyDown({
     param($s, $e)
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F5) {
         $e.SuppressKeyPress = $true
-        if (-not $script:isBusy) { Update-ConnectionStatus $true }
+        if (-not $script:uiState.IsBusy) { Update-ConnectionStatus $true }
     } elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::S) {
         $e.SuppressKeyPress = $true
         Save-CurrentLog
     } elseif ($e.Control -and $e.KeyCode -eq [System.Windows.Forms.Keys]::L) {
         $e.SuppressKeyPress = $true
-        if (-not $script:isBusy) { Clear-MercyLog }
+        if (-not $script:uiState.IsBusy) { Clear-MercyLog }
     }
 })
 
@@ -1067,7 +1180,7 @@ $form.Add_DragEnter({
 
 $form.Add_DragDrop({
     param($s, $e)
-    if ($script:isBusy) {
+    if ($script:uiState.IsBusy) {
         Play-Sfx "warn"
         return
     }
@@ -1076,18 +1189,19 @@ $form.Add_DragDrop({
         $filePath = $files[0]
         $ext = [System.IO.Path]::GetExtension($filePath).ToLower()
         $fileName = [System.IO.Path]::GetFileName($filePath)
+        $quotedPath = Format-QuotedPath -Path $filePath
         if ($ext -eq ".apk") {
             if (Show-DeltaruneDialog "ITEM FOUND" "Install dropped APK [$fileName]?`r`n`r`nProceed?") {
-                [void](Run-LocalCommand "adb" ('install -r "' + $filePath + '"'))
+                [void](Run-LocalCommand "adb" ("install -r " + $quotedPath))
             }
         } elseif ($ext -eq ".zip") {
             if (Show-DeltaruneDialog "ITEM FOUND" "Sideload dropped ZIP [$fileName]?`r`n`r`nProceed?") {
-                [void](Run-LocalCommand "adb" ('sideload "' + $filePath + '"'))
+                [void](Run-LocalCommand "adb" ("sideload " + $quotedPath))
             }
         } elseif ($ext -eq ".img") {
             $part = $cmbPart.Text
             if (Show-DeltaruneDialog "ITEM FOUND" "Flash dropped IMG [$fileName] to [$part]?`r`n`r`nProceed?") {
-                [void](Run-LocalCommand "fastboot" ('flash ' + $part + ' "' + $filePath + '"'))
+                [void](Run-LocalCommand "fastboot" ("flash $part " + $quotedPath))
             }
         } else {
             Play-Sfx "warn"
@@ -1099,7 +1213,7 @@ $form.Add_DragDrop({
 $connTimer = New-Object System.Windows.Forms.Timer
 $connTimer.Interval = 4000
 $connTimer.Add_Tick({
-    if (-not $script:isBusy -and $form.Visible) {
+    if (-not $script:uiState.IsBusy -and $form.Visible -and -not $form.IsDisposed) {
         Update-ConnectionStatus $false
     }
 })
@@ -1115,10 +1229,18 @@ $form.Add_Shown({
     $connTimer.Start()
 })
 
+$form.Add_FormClosing({
+    param($s, $e)
+    if ($script:uiState.IsBusy) {
+        $e.Cancel = $true
+        Play-Sfx "warn"
+        Append-Log "* Wait for the current action to finish before closing.`r`n" $cYellow
+    }
+})
+
 $form.Add_FormClosed({
     $connTimer.Stop()
     $connTimer.Dispose()
-    Stop-AdbDaemon
     $fontGame.Dispose()
     $fontSmall.Dispose()
     $fontLog.Dispose()

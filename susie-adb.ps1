@@ -1,10 +1,12 @@
-param(
-    [Parameter(Position = 0)]
-    [string]$Command = "",
-
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$ExtraArgs = @()
-)
+$rawArgs = @($args)
+$Command = ""
+$ExtraArgs = @()
+if ($rawArgs.Count -gt 0) {
+    $Command = [string]$rawArgs[0]
+    if ($rawArgs.Count -gt 1) {
+        $ExtraArgs = @($rawArgs[1..($rawArgs.Count - 1)] | ForEach-Object { [string]$_ })
+    }
+}
 
 . (Join-Path $PSScriptRoot "core.ps1")
 
@@ -13,8 +15,9 @@ if ($PSVersionTable.PSVersion.Major -lt 7 -and -not $env:SUSIE_ADB_NO_RELAUNCH) 
     if ($preferredHost -match "pwsh\.exe$") {
         $env:SUSIE_ADB_NO_RELAUNCH = "1"
         $forwardArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-STA", "-File", $PSCommandPath)
-        if (-not [string]::IsNullOrWhiteSpace($Command)) { $forwardArgs += $Command }
-        if ($ExtraArgs -and $ExtraArgs.Count -gt 0) { $forwardArgs += $ExtraArgs }
+        if ($rawArgs.Count -gt 0) {
+            $forwardArgs += @($rawArgs | ForEach-Object { [string]$_ })
+        }
         try {
             & $preferredHost @forwardArgs
             exit $LASTEXITCODE
@@ -29,8 +32,10 @@ $hasCli = Test-Path $cliPath
 $hasGui = Test-Path $guiPath
 
 if ($Command -eq "-s" -and $ExtraArgs.Count -ge 2 -and $ExtraArgs[1] -ieq "gui") {
-    $script:SelectedAdbSerial = $ExtraArgs[0]
-    $script:SelectedFastbootSerial = $ExtraArgs[0]
+    $targetSerial = [string]$ExtraArgs[0]
+    $script:SelectedAdbSerial = $targetSerial
+    $script:SelectedFastbootSerial = ""
+    $env:SUSIE_TARGET_SERIAL = "ADB:$targetSerial"
     if ($hasGui) {
         & $guiPath
     } else {

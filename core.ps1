@@ -41,6 +41,53 @@ if (-not (Get-Variable -Name CachedPowerShellHost -Scope Script -ErrorAction Sil
 if (-not (Get-Variable -Name SelectedAdbSerial -Scope Script -ErrorAction SilentlyContinue)) { $script:SelectedAdbSerial = "" }
 if (-not (Get-Variable -Name SelectedFastbootSerial -Scope Script -ErrorAction SilentlyContinue)) { $script:SelectedFastbootSerial = "" }
 
+function Format-QuotedPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '""' }
+    $clean = $Path.Trim().Trim('"')
+    if ($clean -match '^[A-Za-z]:\\$') {
+        return '"' + $clean + '\' + '"'
+    }
+    $clean = $clean.TrimEnd('\')
+    return '"' + $clean + '"'
+}
+
+function Test-PowerShellScriptSyntax {
+    param([string]$FilePath)
+    $tokens = $null
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($FilePath, [ref]$tokens, [ref]$errors)
+    if ($errors -and $errors.Count -gt 0) {
+        return [PSCustomObject]@{ Valid = $false; Error = $errors[0].Message }
+    }
+    return [PSCustomObject]@{ Valid = $true; Error = "" }
+}
+
+function Get-KnownToolFailurePattern {
+    param(
+        [string]$ToolType,
+        [string]$Arguments
+    )
+    if ([string]::IsNullOrWhiteSpace($Arguments)) { return "" }
+    $clean = $Arguments.Trim()
+    # Remove leading -s <serial> if present
+    $clean = ($clean -replace '^\s*-s\s+("[^"]*"|\S+)\s*', '').Trim()
+
+    if ($ToolType -eq "adb") {
+        if ($clean -match '^install(\s|$)') {
+            return '(?m)^Failure\s*\['
+        }
+        if ($clean -match '^(connect|pair)(\s|$)') {
+            return '(?i)(cannot connect|unable to connect|failed to connect|failed to pair|protocol fault|error:)'
+        }
+    } elseif ($ToolType -eq "fastboot") {
+        if ($clean -notmatch '^getvar\s+all(\s|$)') {
+            return '(?m)^FAILED\s*\('
+        }
+    }
+    return ""
+}
+
 function Resolve-PowerShellHost {
     if ($script:CachedPowerShellHost) { return $script:CachedPowerShellHost }
     if ($PSVersionTable.PSVersion.Major -ge 7) {
@@ -168,10 +215,10 @@ function Build-ToolArguments {
         [string]$SerialOverride = ""
     )
     $cleanArgs = if ($null -eq $Arguments) { "" } else { $Arguments.Trim() }
-    if ($cleanArgs -match "^(devices|connect|disconnect|kill-server|start-server|version)(\s|$)") {
+    if ($cleanArgs -match "^(devices|connect|disconnect|pair|kill-server|start-server|version)(\s|$)") {
         return $cleanArgs
     }
-    if ($cleanArgs -match "(^|\s)-s\s+") {
+    if ($cleanArgs -match "^\s*-s\s+") {
         return $cleanArgs
     }
     $targetSerial = if (-not [string]::IsNullOrWhiteSpace($SerialOverride)) {
@@ -194,6 +241,7 @@ function Invoke-QuickProbe {
         [int]$TimeoutMs = 5000
     )
     if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path $ExePath -ErrorAction SilentlyContinue)) { return "" }
+    $proc = $null
     try {
         $pinfo = New-Object System.Diagnostics.ProcessStartInfo
         $pinfo.FileName = $ExePath
@@ -217,6 +265,8 @@ function Invoke-QuickProbe {
         return ($outStr + "`r`n" + $errStr).Trim()
     } catch {
         return ""
+    } finally {
+        if ($proc) { $proc.Dispose() }
     }
 }
 
@@ -224,6 +274,7 @@ function Start-AdbDaemon {
     if ([string]::IsNullOrWhiteSpace($script:AdbPath) -or -not (Test-Path $script:AdbPath -ErrorAction SilentlyContinue)) {
         return $false
     }
+    $proc = $null
     try {
         $pinfo = New-Object System.Diagnostics.ProcessStartInfo
         $pinfo.FileName = $script:AdbPath
@@ -235,11 +286,14 @@ function Start-AdbDaemon {
         return $true
     } catch {
         return $false
+    } finally {
+        if ($proc) { $proc.Dispose() }
     }
 }
 
 function Stop-AdbDaemon {
     if (-not [string]::IsNullOrWhiteSpace($script:AdbPath) -and (Test-Path $script:AdbPath -ErrorAction SilentlyContinue)) {
+        $proc = $null
         try {
             $pinfo = New-Object System.Diagnostics.ProcessStartInfo
             $pinfo.FileName = $script:AdbPath
@@ -248,7 +302,9 @@ function Stop-AdbDaemon {
             $pinfo.CreateNoWindow = $true
             $proc = [System.Diagnostics.Process]::Start($pinfo)
             if ($proc) { [void]$proc.WaitForExit(3000) }
-        } catch {}
+        } catch {} finally {
+            if ($proc) { $proc.Dispose() }
+        }
     }
     try {
         $adbTarget = $script:AdbPath
@@ -259,7 +315,7 @@ function Stop-AdbDaemon {
                     $matched = $true
                 }
             } catch {
-                $matched = $true
+                $matched = $false
             }
             if ($matched) {
                 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
@@ -366,13 +422,13 @@ function Get-ConnectionStatus {
     }
 
     return [PSCustomObject]@{
-        AdbConnected       = ($adbOnline.Count -gt 0)
-        AdbDevices         = @($adbEntries.ToArray())
-        AdbOnlineDevices   = $adbOnline
-        AdbSummaryText     = $adbSummary
-        AdbSeverity        = $adbSeverity
-        FastbootConnected  = ($fbEntries.Count -gt 0)
-        FastbootDevices    = @($fbEntries.ToArray())
+        AdbConnected        = ($adbOnline.Count -gt 0)
+        AdbDevices          = @($adbEntries.ToArray())
+        AdbOnlineDevices    = $adbOnline
+        AdbSummaryText      = $adbSummary
+        AdbSeverity         = $adbSeverity
+        FastbootConnected   = ($fbEntries.Count -gt 0)
+        FastbootDevices     = @($fbEntries.ToArray())
         FastbootSummaryText = $fbSummary
     }
 }
@@ -381,7 +437,9 @@ function Invoke-ToolProcess {
     param(
         [string]$ExePath,
         [string]$Arguments,
-        [scriptblock]$OnTick = $null
+        [scriptblock]$OnTick = $null,
+        [string]$FailurePattern = "",
+        [int]$TimeoutMs = 0
     )
     if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path $ExePath)) {
         return [PSCustomObject]@{
@@ -391,38 +449,64 @@ function Invoke-ToolProcess {
         }
     }
 
-    $pinfo = New-Object System.Diagnostics.ProcessStartInfo
-    $pinfo.FileName = $ExePath
-    $pinfo.Arguments = $Arguments
-    $pinfo.RedirectStandardOutput = $true
-    $pinfo.RedirectStandardError = $true
-    $pinfo.UseShellExecute = $false
-    $pinfo.CreateNoWindow = $true
+    $process = $null
+    try {
+        $pinfo = New-Object System.Diagnostics.ProcessStartInfo
+        $pinfo.FileName = $ExePath
+        $pinfo.Arguments = $Arguments
+        $pinfo.RedirectStandardOutput = $true
+        $pinfo.RedirectStandardError = $true
+        $pinfo.UseShellExecute = $false
+        $pinfo.CreateNoWindow = $true
 
-    $process = New-Object System.Diagnostics.Process
-    $process.StartInfo = $pinfo
-    [void]$process.Start()
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $pinfo
+        [void]$process.Start()
 
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
 
-    $prog = 30
-    if ($null -ne $OnTick) {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $prog = 30
+        $timedOut = $false
+
         while (-not $process.HasExited) {
-            if ($prog -lt 90) { $prog += 4 }
-            & $OnTick $prog
+            if ($TimeoutMs -gt 0 -and $sw.ElapsedMilliseconds -ge $TimeoutMs) {
+                $timedOut = $true
+                try { $process.Kill() } catch {}
+                break
+            }
+            if ($null -ne $OnTick) {
+                if ($prog -lt 90) { $prog += 4 }
+                & $OnTick $prog
+            }
             Start-Sleep -Milliseconds 45
         }
-    }
 
-    $process.WaitForExit()
-    $combined = ($stdoutTask.Result + "`r`n" + $stderrTask.Result).Trim()
-    $hasError = ($process.ExitCode -ne 0) -or ($combined -match "error:|failed|cannot")
+        if ($timedOut) {
+            return [PSCustomObject]@{
+                Success  = $false
+                ExitCode = -1
+                Output   = "Command timed out after $([math]::Round($TimeoutMs / 1000, 1))s."
+            }
+        }
 
-    return [PSCustomObject]@{
-        Success  = (-not $hasError)
-        ExitCode = $process.ExitCode
-        Output   = $combined
+        $process.WaitForExit()
+        [void][System.Threading.Tasks.Task]::WaitAll(@([System.Threading.Tasks.Task]$stdoutTask, [System.Threading.Tasks.Task]$stderrTask), 2000)
+        $outText = if ($stdoutTask.IsCompleted) { $stdoutTask.Result } else { "" }
+        $errText = if ($stderrTask.IsCompleted) { $stderrTask.Result } else { "" }
+        $combined = ($outText + "`r`n" + $errText).Trim()
+
+        $patternHit = (-not [string]::IsNullOrWhiteSpace($FailurePattern)) -and ($combined -match $FailurePattern)
+        $hasError = ($process.ExitCode -ne 0) -or $patternHit
+
+        return [PSCustomObject]@{
+            Success  = (-not $hasError)
+            ExitCode = $process.ExitCode
+            Output   = $combined
+        }
+    } finally {
+        if ($process) { $process.Dispose() }
     }
 }
 
@@ -431,11 +515,13 @@ function Invoke-TargetedTool {
         [string]$ToolType,
         [string]$Arguments,
         [string]$SerialOverride = "",
-        [scriptblock]$OnTick = $null
+        [scriptblock]$OnTick = $null,
+        [int]$TimeoutMs = 0
     )
     $exe = Resolve-ToolExecutable -ToolType $ToolType
     $finalArgs = Build-ToolArguments -ToolType $ToolType -Arguments $Arguments -SerialOverride $SerialOverride
-    return Invoke-ToolProcess -ExePath $exe -Arguments $finalArgs -OnTick $OnTick
+    $failPattern = Get-KnownToolFailurePattern -ToolType $ToolType -Arguments $finalArgs
+    return Invoke-ToolProcess -ExePath $exe -Arguments $finalArgs -OnTick $OnTick -FailurePattern $failPattern -TimeoutMs $TimeoutMs
 }
 
 function Get-BatterySummary {
@@ -557,11 +643,13 @@ function Invoke-PushFile {
         [string]$RemoteDir = "/sdcard/Download/",
         [scriptblock]$OnTick = $null
     )
-    if ([string]::IsNullOrWhiteSpace($LocalPath) -or -not (Test-Path $LocalPath)) {
-        return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Local file not found: $LocalPath" }
+    $cleanLocal = if ($null -eq $LocalPath) { "" } else { $LocalPath.Trim().Trim('"') }
+    if ([string]::IsNullOrWhiteSpace($cleanLocal) -or -not (Test-Path $cleanLocal)) {
+        return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Local file not found: $cleanLocal" }
     }
-    $targetRemote = if ([string]::IsNullOrWhiteSpace($RemoteDir)) { "/sdcard/Download/" } else { $RemoteDir.Trim() }
-    return Invoke-TargetedTool -ToolType "adb" -Arguments ('push "' + $LocalPath + '" "' + $targetRemote + '"') -OnTick $OnTick
+    $targetRemote = if ([string]::IsNullOrWhiteSpace($RemoteDir)) { "/sdcard/Download/" } else { $RemoteDir.Trim().Trim('"') }
+    $quotedLocal = Format-QuotedPath -Path $cleanLocal
+    return Invoke-TargetedTool -ToolType "adb" -Arguments ('push ' + $quotedLocal + ' "' + $targetRemote + '"') -OnTick $OnTick
 }
 
 function Invoke-PullFile {
@@ -570,14 +658,16 @@ function Invoke-PullFile {
         [string]$LocalDir = "",
         [scriptblock]$OnTick = $null
     )
-    if ([string]::IsNullOrWhiteSpace($RemotePath)) {
+    $cleanRemote = if ($null -eq $RemotePath) { "" } else { $RemotePath.Trim().Trim('"') }
+    if ([string]::IsNullOrWhiteSpace($cleanRemote)) {
         return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "Remote path is required." }
     }
-    $targetLocal = if ([string]::IsNullOrWhiteSpace($LocalDir)) { Join-Path $script:CurrentDir "PulledFiles" } else { $LocalDir }
+    $targetLocal = if ([string]::IsNullOrWhiteSpace($LocalDir)) { Join-Path $script:CurrentDir "PulledFiles" } else { $LocalDir.Trim().Trim('"') }
     if (-not (Test-Path $targetLocal)) {
         [void](New-Item -ItemType Directory -Path $targetLocal -Force)
     }
-    return Invoke-TargetedTool -ToolType "adb" -Arguments ('pull "' + $RemotePath.Trim() + '" "' + $targetLocal + '"') -OnTick $OnTick
+    $quotedLocal = Format-QuotedPath -Path $targetLocal
+    return Invoke-TargetedTool -ToolType "adb" -Arguments ('pull "' + $cleanRemote + '" ' + $quotedLocal) -OnTick $OnTick
 }
 
 function Invoke-LogcatDump {
@@ -585,7 +675,7 @@ function Invoke-LogcatDump {
         [string]$OutputDir = "",
         [scriptblock]$OnTick = $null
     )
-    $targetDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) { Join-Path $script:CurrentDir "Logs" } else { $OutputDir }
+    $targetDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) { Join-Path $script:CurrentDir "Logs" } else { $OutputDir.Trim().Trim('"') }
     if (-not (Test-Path $targetDir)) {
         [void](New-Item -ItemType Directory -Path $targetDir -Force)
     }
@@ -617,7 +707,7 @@ function Invoke-ScreenCapture {
         }
     }
 
-    $targetDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) { Join-Path $script:CurrentDir "Screenshots" } else { $OutputDir }
+    $targetDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) { Join-Path $script:CurrentDir "Screenshots" } else { $OutputDir.Trim().Trim('"') }
     if (-not (Test-Path $targetDir)) {
         [void](New-Item -ItemType Directory -Path $targetDir -Force)
     }
@@ -626,6 +716,8 @@ function Invoke-ScreenCapture {
     $outPng = Join-Path $targetDir $fileName
     $capArgs = Build-ToolArguments -ToolType "adb" -Arguments "exec-out screencap -p"
 
+    $proc = $null
+    $ms = $null
     try {
         $pinfo = New-Object System.Diagnostics.ProcessStartInfo
         $pinfo.FileName = $script:AdbPath
@@ -638,24 +730,29 @@ function Invoke-ScreenCapture {
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $pinfo
         [void]$proc.Start()
+
+        $errTask = $proc.StandardError.ReadToEndAsync()
         $ms = New-Object System.IO.MemoryStream
         $proc.StandardOutput.BaseStream.CopyTo($ms)
         $proc.WaitForExit()
+        [void]$errTask.Wait(2000)
+        $errText = if ($errTask.IsCompleted) { $errTask.Result.Trim() } else { "" }
 
-        if ($proc.ExitCode -eq 0 -and $ms.Length -gt 100) {
-            [System.IO.File]::WriteAllBytes($outPng, $ms.ToArray())
-            $ms.Dispose()
+        $bytes = $ms.ToArray()
+        $isPng = ($bytes.Length -gt 8) -and ($bytes[0] -eq 0x89) -and ($bytes[1] -eq 0x50) -and ($bytes[2] -eq 0x4E) -and ($bytes[3] -eq 0x47)
+        if ($proc.ExitCode -eq 0 -and $isPng) {
+            [System.IO.File]::WriteAllBytes($outPng, $bytes)
             return [PSCustomObject]@{
                 Success = $true
                 Path    = $outPng
                 Message = "Saved screenshot: $outPng"
             }
         }
-        $ms.Dispose()
+        $detail = if (-not [string]::IsNullOrWhiteSpace($errText)) { $errText } else { "Check ADB connection." }
         return [PSCustomObject]@{
             Success = $false
             Path    = ""
-            Message = "Screenshot failed. Check ADB connection."
+            Message = "Screenshot failed: $detail"
         }
     } catch {
         return [PSCustomObject]@{
@@ -663,6 +760,9 @@ function Invoke-ScreenCapture {
             Path    = ""
             Message = "Screenshot error: $($_.Exception.Message)"
         }
+    } finally {
+        if ($ms) { $ms.Dispose() }
+        if ($proc) { $proc.Dispose() }
     }
 }
 
@@ -722,6 +822,10 @@ function Invoke-SelfUpdate {
             if ((Get-Item $tmpFile).Length -lt 10) {
                 throw "Downloaded file $f is unexpectedly empty."
             }
+            $syntax = Test-PowerShellScriptSyntax -FilePath $tmpFile
+            if (-not $syntax.Valid) {
+                throw "Syntax check failed for ${f}: $($syntax.Error)"
+            }
         }
         foreach ($f in $toUpdate) {
             Copy-Item -Path (Join-Path $stageDir $f) -Destination (Join-Path $script:ToolHomeDir $f) -Force
@@ -753,13 +857,14 @@ function Invoke-UninstallTool {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($script:ToolHomeDir)) {
+        $normHome = $script:ToolHomeDir.TrimEnd('\')
         $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and ($_ -ine $script:ToolHomeDir) })
+        $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and ($_.TrimEnd('\') -ine $normHome) })
         [Environment]::SetEnvironmentVariable("Path", ($segments -join ";"), "User")
 
-        $leaf = Split-Path -Leaf $script:ToolHomeDir
-        if ($leaf -eq "ThinhSusieADB" -and (Test-Path $script:ToolHomeDir)) {
-            $cmdLine = "/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q `"$script:ToolHomeDir`""
+        $leaf = Split-Path -Leaf $normHome
+        if ($leaf -eq "ThinhSusieADB" -and (Test-Path $normHome)) {
+            $cmdLine = "/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q `"$normHome`""
             Start-Process -FilePath "cmd.exe" -ArgumentList $cmdLine -WindowStyle Hidden
         }
     }

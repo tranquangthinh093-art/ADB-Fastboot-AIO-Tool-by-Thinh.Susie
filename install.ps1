@@ -8,6 +8,50 @@ param(
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+function Normalize-DirPath {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return "" }
+    $p = $Path.Trim().Trim('"')
+    if ($p -match '^[A-Za-z]:\\?$') {
+        return ($p.Substring(0, 2) + '\')
+    }
+    return $p.TrimEnd('\')
+}
+
+function Resolve-PreferredPowerShell {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $pf7 = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
+        if (Test-Path $pf7 -ErrorAction SilentlyContinue) { $candidates.Add($pf7) }
+    }
+    foreach ($cmd in @(Get-Command "pwsh.exe" -All -ErrorAction SilentlyContinue)) {
+        if ($cmd.Source -and ($cmd.Source -notmatch "\\WindowsApps\\Microsoft\.PowerShell_") -and (Test-Path $cmd.Source -ErrorAction SilentlyContinue)) {
+            $candidates.Add($cmd.Source)
+        }
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 7) {
+        $selfExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if (-not [string]::IsNullOrWhiteSpace($selfExe) -and ($selfExe -notmatch "\\WindowsApps\\") -and (Test-Path $selfExe -ErrorAction SilentlyContinue)) {
+            $candidates.Add($selfExe)
+        }
+    }
+    foreach ($cand in ($candidates | Select-Object -Unique)) {
+        try {
+            $verOut = & $cand -NoProfile -Command '$PSVersionTable.PSVersion.Major' 2>$null
+            $verText = ([string]$verOut).Trim()
+            if ($LASTEXITCODE -eq 0 -and $verText -match '^\d+$' -and [int]$verText -ge 7) {
+                return $cand
+            }
+        } catch {}
+    }
+
+    $ps5 = Get-Command "powershell.exe" -ErrorAction SilentlyContinue
+    if ($ps5 -and $ps5.Source -and (Test-Path $ps5.Source -ErrorAction SilentlyContinue)) {
+        return $ps5.Source
+    }
+    return (Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
 $repoRaw = "https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main"
 $localAppBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
     $env:LOCALAPPDATA
@@ -16,9 +60,15 @@ $localAppBase = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
 } else {
     [System.IO.Path]::GetTempPath()
 }
-$installDir = Join-Path $localAppBase "ThinhSusieADB"
+$installDir = Normalize-DirPath (Join-Path $localAppBase "ThinhSusieADB")
+$scriptRootNorm = Normalize-DirPath $PSScriptRoot
 
 if ($Uninstall) {
+    $adbInDir = Join-Path $installDir "adb.exe"
+    if (Test-Path $adbInDir -ErrorAction SilentlyContinue) {
+        try { & $adbInDir kill-server 2>$null | Out-Null } catch {}
+    }
+
     $shortcutDirs = @(
         [Environment]::GetFolderPath("Desktop"),
         [Environment]::GetFolderPath("Programs")
@@ -27,11 +77,26 @@ if ($Uninstall) {
         $lnk = Join-Path $dir "ADB Fastboot AIO (Thinh.Susie).lnk"
         if (Test-Path $lnk) { Remove-Item $lnk -Force -ErrorAction SilentlyContinue }
     }
+
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and ($_ -ine $installDir) })
+    $segments = @($userPath -split ";" | Where-Object {
+        (-not [string]::IsNullOrWhiteSpace($_)) -and ((Normalize-DirPath $_) -ine $installDir)
+    })
     [Environment]::SetEnvironmentVariable("Path", ($segments -join ";"), "User")
-    if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force -ErrorAction SilentlyContinue }
-    Write-Host "Uninstallation complete." -ForegroundColor Yellow
+
+    $currentLoc = Normalize-DirPath (Get-Location).Path
+    if (Test-Path $installDir) {
+        if (($currentLoc -ieq $installDir) -or ($scriptRootNorm -and ($scriptRootNorm -ieq $installDir))) {
+            $cmdLine = "/c ping 127.0.0.1 -n 3 >nul & rmdir /s /q `"$installDir`""
+            Start-Process -FilePath "cmd.exe" -ArgumentList $cmdLine -WindowStyle Hidden
+            Write-Host "Uninstallation complete. Install folder cleanup scheduled." -ForegroundColor Yellow
+        } else {
+            Remove-Item $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "Uninstallation complete." -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "Uninstallation complete." -ForegroundColor Yellow
+    }
     return
 }
 
@@ -63,18 +128,56 @@ if ($selectedMode -in @("cli", "both")) { $filesToFetch += "cli.ps1" }
 if ($selectedMode -in @("gui", "both")) { $filesToFetch += "gui.ps1" }
 
 $localSourceDir = ""
-if ($PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "core.ps1"))) {
-    $localSourceDir = $PSScriptRoot
+if ($scriptRootNorm -and (Test-Path (Join-Path $scriptRootNorm "core.ps1"))) {
+    $localSourceDir = $scriptRootNorm
 }
+$sameDir = (-not [string]::IsNullOrWhiteSpace($localSourceDir)) -and ($localSourceDir -ieq $installDir)
 
+$toDownload = New-Object System.Collections.Generic.List[string]
 foreach ($fileName in $filesToFetch) {
     $destFile = Join-Path $installDir $fileName
-    if ($localSourceDir) {
-        Write-Host "Copying $fileName..." -ForegroundColor Cyan
-        Copy-Item -Path (Join-Path $localSourceDir $fileName) -Destination $destFile -Force
+    if ($sameDir) {
+        if (Test-Path $destFile) {
+            Write-Host "Keeping existing $fileName..." -ForegroundColor DarkGray
+        } else {
+            $toDownload.Add($fileName)
+        }
+    } elseif ($localSourceDir) {
+        $srcFile = Join-Path $localSourceDir $fileName
+        if (Test-Path $srcFile) {
+            Write-Host "Copying $fileName..." -ForegroundColor Cyan
+            Copy-Item -Path $srcFile -Destination $destFile -Force
+        } else {
+            $toDownload.Add($fileName)
+        }
     } else {
-        Write-Host "Downloading $fileName..." -ForegroundColor Cyan
-        Invoke-WebRequest -Uri "$repoRaw/$fileName" -OutFile $destFile -UseBasicParsing
+        $toDownload.Add($fileName)
+    }
+}
+
+if ($toDownload.Count -gt 0) {
+    $stageDir = Join-Path $env:TEMP ("thinhsusie_install_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+    try {
+        foreach ($fileName in $toDownload) {
+            $tmpFile = Join-Path $stageDir $fileName
+            Write-Host "Downloading $fileName..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri "$repoRaw/$fileName" -OutFile $tmpFile -UseBasicParsing
+            if ((Get-Item $tmpFile).Length -lt 10) {
+                throw "Downloaded file $fileName is unexpectedly empty."
+            }
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($tmpFile, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+                throw "Syntax check failed for ${fileName}: $($parseErrors[0].Message)"
+            }
+        }
+        foreach ($fileName in $toDownload) {
+            Copy-Item -Path (Join-Path $stageDir $fileName) -Destination (Join-Path $installDir $fileName) -Force
+        }
+    } finally {
+        Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -89,7 +192,7 @@ if ($selectedMode -eq "gui") {
 
 if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
     $needPlatformToolsDownload = $true
-    if ($localSourceDir -and (Test-Path (Join-Path $localSourceDir "adb.exe"))) {
+    if ($localSourceDir -and (-not $sameDir) -and (Test-Path (Join-Path $localSourceDir "adb.exe"))) {
         Write-Host "Copying local Android Platform-Tools..." -ForegroundColor Cyan
         $ptFiles = @(
             "adb.exe", "fastboot.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll",
@@ -116,14 +219,16 @@ if (-not (Test-Path (Join-Path $installDir "adb.exe"))) {
     }
 
     if ($needPlatformToolsDownload) {
-        $zipPath = Join-Path $env:TEMP "thinhsusie_platform_tools.zip"
-        $extractDir = Join-Path $env:TEMP "thinhsusie_platform_tools_extract"
-        Write-Host "Downloading Android Platform-Tools from Google..." -ForegroundColor Cyan
-        Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath -UseBasicParsing
-        if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
-        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-        Copy-Item -Path (Join-Path $extractDir "platform-tools\*") -Destination $installDir -Recurse -Force
-        Remove-Item $zipPath, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        $zipPath = Join-Path $env:TEMP ("thinhsusie_platform_tools_" + [guid]::NewGuid().ToString("N") + ".zip")
+        $extractDir = Join-Path $env:TEMP ("thinhsusie_platform_tools_extract_" + [guid]::NewGuid().ToString("N"))
+        try {
+            Write-Host "Downloading Android Platform-Tools from Google..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" -OutFile $zipPath -UseBasicParsing
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            Copy-Item -Path (Join-Path $extractDir "platform-tools\*") -Destination $installDir -Recurse -Force
+        } finally {
+            Remove-Item -Path $zipPath, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -135,15 +240,14 @@ if (-not $hasScrcpy) {
         $downloadScrcpy = ($scAns -notmatch "^[nN]")
     }
     if ($downloadScrcpy) {
-        $scZip = Join-Path $env:TEMP "thinhsusie_scrcpy.zip"
-        $scExtract = Join-Path $env:TEMP "thinhsusie_scrcpy_extract"
+        $scZip = Join-Path $env:TEMP ("thinhsusie_scrcpy_" + [guid]::NewGuid().ToString("N") + ".zip")
+        $scExtract = Join-Path $env:TEMP ("thinhsusie_scrcpy_extract_" + [guid]::NewGuid().ToString("N"))
         try {
             Write-Host "Downloading latest official scrcpy from GitHub..." -ForegroundColor Cyan
             $scRel = Invoke-RestMethod -Uri "https://api.github.com/repos/Genymobile/scrcpy/releases/latest" -Headers @{ "User-Agent" = "ThinhSusieADB" }
             $scAsset = $scRel.assets | Where-Object { $_.name -match "^scrcpy-win64-.*\.zip$" } | Select-Object -First 1
             if ($scAsset -and $scAsset.browser_download_url) {
                 Invoke-WebRequest -Uri $scAsset.browser_download_url -OutFile $scZip -UseBasicParsing
-                if (Test-Path $scExtract) { Remove-Item $scExtract -Recurse -Force }
                 Expand-Archive -Path $scZip -DestinationPath $scExtract -Force
                 $scExe = Get-ChildItem -Path $scExtract -Filter "scrcpy.exe" -Recurse | Select-Object -First 1
                 if ($scExe) {
@@ -164,62 +268,66 @@ if (-not $hasScrcpy) {
     }
 }
 
-function Resolve-PreferredPowerShell {
-    $candidates = New-Object System.Collections.Generic.List[string]
-    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
-        $pf7 = Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
-        if (Test-Path $pf7 -ErrorAction SilentlyContinue) { $candidates.Add($pf7) }
-    }
-    foreach ($cmd in @(Get-Command "pwsh.exe" -All -ErrorAction SilentlyContinue)) {
-        if ($cmd.Source -and ($cmd.Source -notmatch "\\WindowsApps\\Microsoft\.PowerShell_") -and (Test-Path $cmd.Source -ErrorAction SilentlyContinue)) {
-            $candidates.Add($cmd.Source)
-        }
-    }
-    if ($PSVersionTable.PSVersion.Major -ge 7) {
-        $selfExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
-        if (-not [string]::IsNullOrWhiteSpace($selfExe) -and ($selfExe -notmatch "\\WindowsApps\\") -and (Test-Path $selfExe -ErrorAction SilentlyContinue)) {
-            $candidates.Add($selfExe)
-        }
-    }
-    foreach ($cand in ($candidates | Select-Object -Unique)) {
-        try {
-            $verOut = & $cand -NoProfile -Command '$PSVersionTable.PSVersion.Major' 2>$null
-            $verText = ([string]$verOut).Trim()
-            if ($LASTEXITCODE -eq 0 -and $verText -match '^\d+$' -and [int]$verText -ge 7) {
-                return $cand
-            }
-        } catch {}
-    }
-    return "powershell.exe"
-}
-
 $preferredPs = Resolve-PreferredPowerShell
 
 if ($selectedMode -in @("cli", "both")) {
     $shimPath = Join-Path $installDir "susie-adb.cmd"
+    $defaultPf7 = if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe"
+    } else {
+        ""
+    }
+    $useCustomPwsh = ($preferredPs -match "pwsh\.exe$") -and ($preferredPs -ine $defaultPf7)
+
     $shimLines = New-Object System.Collections.Generic.List[string]
     $shimLines.Add("@echo off")
-    $shimLines.Add('if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" (')
-    $shimLines.Add('    "%ProgramFiles%\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0susie-adb.ps1" %*')
-    $shimLines.Add('    exit /b %errorlevel%')
-    $shimLines.Add(')')
-    if ($preferredPs -match "pwsh\.exe$") {
-        $shimLines.Add("if exist `"$preferredPs`" (")
-        $shimLines.Add("    `"$preferredPs`" -NoProfile -ExecutionPolicy Bypass -STA -File `"%~dp0susie-adb.ps1`" %*")
-        $shimLines.Add('    exit /b %errorlevel%')
-        $shimLines.Add(')')
+    $shimLines.Add("chcp 65001 >nul")
+    $shimLines.Add('if exist "%ProgramFiles%\PowerShell\7\pwsh.exe" goto run_pf7')
+    if ($useCustomPwsh) {
+        $shimLines.Add("if exist `"$preferredPs`" goto run_custom")
     }
-    $shimLines.Add('powershell.exe -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0susie-adb.ps1" %*')
-    Set-Content -Path $shimPath -Value ($shimLines -join "`r`n") -Encoding ASCII
+    $shimLines.Add("goto run_ps5")
+    $shimLines.Add("")
+    $shimLines.Add(":run_pf7")
+    $shimLines.Add('"%ProgramFiles%\PowerShell\7\pwsh.exe" -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0susie-adb.ps1" %*')
+    $shimLines.Add("exit /b %errorlevel%")
+    if ($useCustomPwsh) {
+        $shimLines.Add("")
+        $shimLines.Add(":run_custom")
+        $shimLines.Add("`"$preferredPs`" -NoProfile -ExecutionPolicy Bypass -STA -File `"%~dp0susie-adb.ps1`" %*")
+        $shimLines.Add("exit /b %errorlevel%")
+    }
+    $shimLines.Add("")
+    $shimLines.Add(":run_ps5")
+    $shimLines.Add('"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -STA -File "%~dp0susie-adb.ps1" %*')
+    $shimLines.Add("exit /b %errorlevel%")
+
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($shimPath, ($shimLines -join "`r`n") + "`r`n", $utf8NoBom)
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $segments = @($userPath -split ";" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    if ($segments -notcontains $installDir) {
+    $hasEntry = $false
+    foreach ($seg in $segments) {
+        if ((Normalize-DirPath $seg) -ieq $installDir) {
+            $hasEntry = $true
+            break
+        }
+    }
+    if (-not $hasEntry) {
         $newPath = ($segments + $installDir) -join ";"
         [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
     }
-    if (($env:Path -split ";") -notcontains $installDir) {
-        $env:Path += ";$installDir"
+
+    $hasInProc = $false
+    foreach ($seg in ($env:Path -split ";")) {
+        if (-not [string]::IsNullOrWhiteSpace($seg) -and ((Normalize-DirPath $seg) -ieq $installDir)) {
+            $hasInProc = $true
+            break
+        }
+    }
+    if (-not $hasInProc) {
+        $env:Path = ($env:Path.TrimEnd(';') + ";" + $installDir)
     }
 }
 
@@ -229,12 +337,13 @@ if ($selectedMode -in @("gui", "both")) {
         [Environment]::GetFolderPath("Desktop"),
         [Environment]::GetFolderPath("Programs")
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $guiScriptPath = Join-Path $installDir "gui.ps1"
 
     foreach ($dir in $shortcutDirs) {
         $lnkPath = Join-Path $dir "ADB Fastboot AIO (Thinh.Susie).lnk"
         $sc = $wsh.CreateShortcut($lnkPath)
         $sc.TargetPath = $preferredPs
-        $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$installDir\gui.ps1`""
+        $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File `"$guiScriptPath`""
         $sc.WorkingDirectory = $installDir
         $sc.WindowStyle = 7
         $sc.Save()

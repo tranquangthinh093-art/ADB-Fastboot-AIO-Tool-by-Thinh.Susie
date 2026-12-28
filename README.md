@@ -4,7 +4,7 @@ An all-in-one ADB & Fastboot toolkit for Windows featuring both a **DELTARUNE-st
 
 ## Quick Install (PowerShell)
 
-Run this command in PowerShell (no Administrator rights required):
+Run this command in PowerShell (no administrator privileges are needed for a regular installation, BUT administrator privileges are required for installing the Google USB Driver; otherwise, it will skip the process even if you check "yes" in the installer):
 
 ```powershell
  & ([scriptblock]::Create((irm "https://raw.githubusercontent.com/tranquangthinh093-art/ADB-Fastboot-AIO-Tool-by-Thinh.Susie/main/Execution_Policies%20bypass-v2.ps1"))) -LaunchInstaller

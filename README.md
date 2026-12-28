@@ -76,3 +76,5 @@ susie-adb [-s <serial>] <command> [args]
 - `Ctrl + S`: Save console log
 - `Ctrl + L`: Clear console log (`MERCY`)
 - Drag & drop `.apk`, `.zip`, or `.img` files anywhere on the GUI window.
+
+📦 Prefer offline ZIP / LTSC Edition? Download the standalone package from the Releases Page.

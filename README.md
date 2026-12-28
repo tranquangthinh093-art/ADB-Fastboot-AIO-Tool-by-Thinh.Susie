@@ -78,3 +78,12 @@ susie-adb [-s <serial>] <command> [args]
 - Drag & drop `.apk`, `.zip`, or `.img` files anywhere on the GUI window.
 
 📦 Prefer offline ZIP / LTSC Edition? Download the standalone package from the Releases Page.
+### Setup Shortcut
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/c900073f-8c54-4fd5-a7cc-0733404dbb3d" />
+
+### GUI Shortcut
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/50835f4a-1e21-4d2b-9da1-9d09ecaa0678" />
+
+### CLI Shortcut
+<img width="1918" height="1079" alt="image" src="https://github.com/user-attachments/assets/9c55cf89-6391-4682-859a-f161d2fd0a24" />
+

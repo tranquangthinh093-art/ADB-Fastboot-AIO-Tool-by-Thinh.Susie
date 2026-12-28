@@ -87,3 +87,6 @@ susie-adb [-s <serial>] <command> [args]
 ### CLI Shortcut
 <img width="1918" height="1079" alt="image" src="https://github.com/user-attachments/assets/9c55cf89-6391-4682-859a-f161d2fd0a24" />
 
+### LTSC GUI Shortcut
+<img width="1919" height="1079" alt="image" src="https://github.com/user-attachments/assets/8059a4a8-df22-4839-a3f5-919142dd6e8d" />
+
